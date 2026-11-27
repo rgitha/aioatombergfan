@@ -16,3 +16,9 @@ class DeviceBusy(AtombergError):
 
 class NotConnected(AtombergError):
     """An operation ran but the BLE link could not be established."""
+
+
+class CommandNotConfirmed(AtombergError):
+    """A command was sent but the fan didn't acknowledge it in time (no
+    write response): it may or may not have acted. The link is closed and
+    the state read back."""
