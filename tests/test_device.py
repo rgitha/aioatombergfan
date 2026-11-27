@@ -210,10 +210,11 @@ async def test_no_stuck_warning_when_not_heard(fake_fan, monkeypatch, caplog):
 
 
 async def test_background_read_gives_way_to_a_waiting_user(fake_fan):
-    from aioatombergfan.const import STATE_CHAR
+    from aioatombergfan.const import CMD_CHAR
 
     fan, client = fake_fan
     await fan.set_power(True)  # connect
+    await fan._read_back  # its read-back
     client.reads.clear()
     async with fan._command_queue(None):  # hold the queue
         background = asyncio.ensure_future(fan.async_refresh())
@@ -222,7 +223,9 @@ async def test_background_read_gives_way_to_a_waiting_user(fake_fan):
         await asyncio.sleep(0)
     await background
     await user
-    assert STATE_CHAR not in client.reads  # the background read gave way
+    await fan._read_back
+    # The background read gave way; the only read is the command's read-back.
+    assert client.reads.count(CMD_CHAR) == 1
     assert client.writes[-1] == b'{"speed":2}'
 
 
@@ -327,3 +330,298 @@ async def test_last_read_follows_successful_reads(fake_fan, monkeypatch):
     assert fan.last_read is None  # a command alone isn't a read
     await fan.async_refresh(user=True)
     assert fan.last_read == 123.0
+
+
+# ---- reconnect gap ---------------------------------------------------------
+
+def _record_link_times(client):
+    """Wrap the fake client so each connect start and disconnect end is timed."""
+    import time
+
+    times = {"up": [], "down": []}
+    real_connect, real_disconnect = client.connect, client.disconnect
+
+    async def _connect():
+        times["up"].append(time.monotonic())
+        await real_connect()
+
+    async def _disconnect():
+        await real_disconnect()
+        times["down"].append(time.monotonic())
+
+    client.connect, client.disconnect = _connect, _disconnect
+    return times
+
+
+GAP = 0.2
+
+
+async def test_gap_after_idle_disconnect_and_user_command_still_completes(fake_fan, monkeypatch):
+    from aioatombergfan import device as devmod
+
+    monkeypatch.setattr(devmod, "RECONNECT_GAP", GAP)
+    fan, client = fake_fan
+    times = _record_link_times(client)
+    await fan.set_power(True)
+    await asyncio.sleep(0.08)  # idle disconnect (0.05)
+    assert not fan.connected
+    await fan.set_led(True)  # a user command inside the gap waits it out, then succeeds
+    assert times["up"][1] - times["down"][0] >= GAP - 0.01
+    assert client.writes[-1] == b'{"led":true}'
+
+
+async def test_gap_after_an_unexpected_drop(make_fan, monkeypatch):
+    from aioatombergfan import device as devmod
+
+    fan, client = make_fan(persistent=True)
+    monkeypatch.setattr(devmod, "RECONNECT_GAP", GAP)
+    times = _record_link_times(client)
+    await fan.set_power(True)
+    await client.disconnect()  # the fan or proxy drops the link
+    await fan.set_led(True)
+    assert times["up"][1] - times["down"][0] >= GAP - 0.01
+    await fan.async_shutdown()
+
+
+async def test_gap_after_a_failed_attempt(fake_fan, monkeypatch):
+    import time
+
+    from aioatombergfan import device as devmod
+    from aioatombergfan.exceptions import NotConnected
+
+    monkeypatch.setattr(devmod, "RECONNECT_GAP", GAP)
+    fan, client = fake_fan
+    real = devmod._raw_connect
+    starts = []
+
+    async def _failing(dev, cb):
+        starts.append(time.monotonic())
+        if len(starts) == 1:
+            raise devmod.BleakError("timeout")
+        return await real(dev, cb)
+
+    monkeypatch.setattr(devmod, "_raw_connect", _failing)
+    with pytest.raises(NotConnected):
+        await fan.async_refresh()
+    await fan.async_refresh()
+    assert starts[1] - starts[0] >= GAP - 0.01
+
+
+async def test_gap_after_closing_a_late_link(fake_fan, monkeypatch):
+    import time
+
+    from aioatombergfan import device as devmod
+    from aioatombergfan.exceptions import NotConnected
+
+    monkeypatch.setattr(devmod, "RECONNECT_GAP", GAP)
+    monkeypatch.setattr(devmod, "CONNECT_TIMEOUT", 0.05)
+    fan, client = fake_fan
+    times = _record_link_times(client)
+    real = devmod._raw_connect
+    slow = [True]
+
+    async def _maybe_slow(dev, cb):
+        if slow[0]:
+            slow[0] = False
+            await asyncio.sleep(0.1)
+        return await real(dev, cb)
+
+    monkeypatch.setattr(devmod, "_raw_connect", _maybe_slow)
+    with pytest.raises(NotConnected):
+        await fan.set_power(True)  # gives up before the link comes up
+    await asyncio.sleep(0.1)  # the late link comes up and is closed
+    assert len(times["down"]) == 1
+    monkeypatch.setattr(devmod, "CONNECT_TIMEOUT", 5.0)
+    await fan.set_power(True)
+    assert times["up"][1] - times["down"][0] >= GAP - 0.01
+
+
+async def test_gap_is_shared_by_every_object_for_the_same_fan(make_fan, monkeypatch):
+    from aioatombergfan import device as devmod
+
+    fan, client = make_fan()
+    monkeypatch.setattr(devmod, "RECONNECT_GAP", GAP)
+    times = _record_link_times(client)
+    await fan.set_power(True)
+    await fan.async_disconnect()  # e.g. the setup flow's own connection closes
+    other = devmod.AtombergFan(type(fan._device)(), "R1")  # e.g. the integration's
+    await other.set_led(True)
+    assert times["up"][1] - times["down"][0] >= GAP - 0.01
+    await other.async_shutdown()
+
+
+async def test_other_fans_do_not_wait(make_fan, monkeypatch):
+    import time
+
+    from aioatombergfan import device as devmod
+
+    fan, _client = make_fan()
+    monkeypatch.setattr(devmod, "RECONNECT_GAP", 5.0)
+    await fan.set_power(True)
+    await fan.async_disconnect()
+    other = devmod.AtombergFan(type(fan._device)(address="34:CD:B0:00:00:02"), "R1")
+    started = time.monotonic()
+    await other.set_led(True)
+    assert time.monotonic() - started < 1.0
+    await other.async_shutdown()
+
+
+# ---- aer-style limits, read-back and exchange status -------------------------
+
+async def test_unacknowledged_command_fails_closes_the_link_and_reads_back(fake_fan, monkeypatch):
+    from aioatombergfan import device as devmod
+    from aioatombergfan.const import CMD_CHAR
+    from aioatombergfan.exceptions import CommandNotConfirmed
+
+    monkeypatch.setattr(devmod, "ACK_TIMEOUT", 0.05)
+    fan, client = fake_fan
+
+    async def _no_response(_uuid, data, response=True):
+        await asyncio.sleep(1)
+
+    client.write_gatt_char = _no_response
+    with pytest.raises(CommandNotConfirmed):
+        await fan.set_led(True)
+    assert not fan.connected and fan.exchange_ok is False
+    assert fan.state is None or fan.state.led is False  # not applied without an ack
+    await fan._read_back  # read back anyway: it may have acted
+    assert CMD_CHAR in client.reads and fan.exchange_ok is True
+
+
+async def test_acknowledged_command_shows_at_once_then_read_back_corrects(fake_fan):
+    from aioatombergfan.const import CMD_CHAR
+
+    fan, client = fake_fan
+    await fan.async_refresh()  # LED off (fake state 14000300)
+    reads = client.reads.count(CMD_CHAR)
+    await fan.set_led(True)
+    assert fan.state.led is True  # shown on the acknowledgement
+    assert client.reads.count(CMD_CHAR) == reads  # the press didn't wait for the read-back
+    await fan._read_back
+    assert fan.state.led is False  # the fake fan didn't really change: corrected
+
+
+async def test_quick_commands_share_one_read_back(fake_fan):
+    from aioatombergfan.const import CMD_CHAR
+
+    fan, client = fake_fan
+    async with fan._command_queue(None):  # hold the queue while presses arrive
+        presses = [
+            asyncio.ensure_future(fan.set_led(True)),
+            asyncio.ensure_future(fan.set_sleep(True)),
+            asyncio.ensure_future(fan.set_speed(3)),
+        ]
+        await asyncio.sleep(0)
+    await asyncio.gather(*presses)
+    await fan._read_back
+    await asyncio.sleep(0.01)
+    assert client.reads.count(CMD_CHAR) == 1
+
+
+async def test_read_without_reply_fails_within_the_limit(fake_fan, monkeypatch):
+    from aioatombergfan import device as devmod
+    from aioatombergfan.exceptions import NotConnected
+
+    monkeypatch.setattr(devmod, "READ_TIMEOUT", 0.05)
+    fan, client = fake_fan
+
+    async def _stuck(_uuid):
+        await asyncio.sleep(1)
+
+    client.read_gatt_char = _stuck
+    with pytest.raises(NotConnected, match="no reply"):
+        await fan.async_refresh(user=True)
+    assert not fan.connected and fan.exchange_ok is False
+
+
+async def test_presses_queued_before_a_failed_connect_fail_at_once(fake_fan, monkeypatch):
+    import time
+
+    from aioatombergfan import device as devmod
+    from aioatombergfan.exceptions import NotConnected
+
+    fan, _client = fake_fan
+
+    async def _slow_fail(dev, cb):
+        await asyncio.sleep(0.2)
+        raise devmod.BleakError("timeout")
+
+    monkeypatch.setattr(devmod, "_raw_connect", _slow_fail)
+    first = asyncio.ensure_future(fan.set_led(True))
+    await asyncio.sleep(0.01)
+    second = asyncio.ensure_future(fan.set_sleep(True))  # queued behind the first
+    with pytest.raises(NotConnected):
+        await first
+    started = time.monotonic()
+    with pytest.raises(NotConnected, match="earlier request"):
+        await second
+    assert time.monotonic() - started < 0.1  # not its own 5 s
+
+
+async def test_update_status_shares_a_read_in_progress(fake_fan):
+    from aioatombergfan.const import CMD_CHAR
+
+    fan, client = fake_fan
+    first = asyncio.ensure_future(fan.async_refresh())
+    await asyncio.sleep(0)
+    second = await fan.async_refresh(user=True)
+    assert second is await first
+    assert client.reads.count(CMD_CHAR) == 1
+
+
+async def test_identify_puts_the_led_back_when_cancelled(fake_fan, monkeypatch):
+    from aioatombergfan import device as devmod
+
+    monkeypatch.setattr(devmod, "IDENTIFY_INTERVAL", 0.2)
+    fan, client = fake_fan
+    task = asyncio.ensure_future(fan.identify())
+    await asyncio.sleep(0.05)  # mid-blink: LED on
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(0.01)
+    assert client.writes[-1] == b'{"led":false}'  # put back
+
+
+async def test_identify_restore_failure_is_only_logged(fake_fan, monkeypatch, caplog):
+    from aioatombergfan import device as devmod
+    from aioatombergfan.exceptions import CommandNotConfirmed
+
+    monkeypatch.setattr(devmod, "ACK_TIMEOUT", 0.05)
+    fan, client = fake_fan
+    real = client.write_gatt_char
+    writes = 0
+
+    async def _second_write_hangs(uuid, data, response=True):
+        nonlocal writes
+        writes += 1
+        if writes >= 2:
+            await asyncio.sleep(1)
+        await real(uuid, data, response)
+
+    client.write_gatt_char = _second_write_hangs
+    with pytest.raises(CommandNotConfirmed):  # the reason identify ended
+        await fan.identify()
+    assert "could not put the LEDs back" in caplog.text
+
+
+async def test_exchange_ok_follows_the_last_exchange(fake_fan, monkeypatch):
+    from aioatombergfan import device as devmod
+    from aioatombergfan.exceptions import NotConnected
+
+    fan, _client = fake_fan
+    seen = []
+    fan.add_exchange_callback(seen.append)
+    await fan.async_refresh()
+
+    async def _fail(dev, cb):
+        raise devmod.BleakError("timeout")
+
+    await asyncio.sleep(0.08)  # idle disconnect
+    real = devmod._raw_connect
+    monkeypatch.setattr(devmod, "_raw_connect", _fail)
+    with pytest.raises(NotConnected):
+        await fan.async_refresh()
+    monkeypatch.setattr(devmod, "_raw_connect", real)
+    await fan.async_refresh()
+    assert seen == [True, False, True]

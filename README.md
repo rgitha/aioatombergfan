@@ -47,6 +47,11 @@ asyncio.run(main())
 - Connect-on-demand by default: the link opens for an operation, reads the state and closes
   after a short idle period. It doesn't subscribe to notifications: the fan stops answering
   subscription requests after a few links that each subscribed, until it's power-cycled.
+- A command someone is waiting for gets 5 seconds for a turn and the link, then 5 seconds
+  for its acknowledgement (the write response); a read gets 5 seconds to answer. A command
+  updates the state on its acknowledgement, and the state is read back in the background.
+- A new connection never starts within 2 seconds of a link to the same fan going down, however
+  it went down and whatever starts the next one.
 - Pass `persistent=True` for an always-open link: it subscribes once, so every change,
   including those made with the physical remote, arrives at once.
 

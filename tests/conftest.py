@@ -76,6 +76,8 @@ def make_fan(monkeypatch):
         monkeypatch.setattr(devmod, "_raw_connect", _fake_raw_connect)
         monkeypatch.setattr(devmod, "CONNECT_SETTLE", 0.0)
         monkeypatch.setattr(devmod, "IDLE_DISCONNECT", 0.05)
+        monkeypatch.setattr(devmod, "RECONNECT_GAP", 0.0)  # tests that need it set their own
+        monkeypatch.setattr(devmod, "_LINK_DOWN_AT", {})
         fan = devmod.AtombergFan(FakeBLEDevice(), series=series, persistent=persistent)
         return fan, client
 

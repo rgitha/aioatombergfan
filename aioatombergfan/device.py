@@ -21,9 +21,23 @@ Connection model:
 * A user request gets a deadline: it must get its turn and the link within
   `CONNECT_TIMEOUT` of the request, or fail (`DeviceBusy` / `NotConnected`)
   rather than go out late. Background reads wait for the whole attempt, and
-  give way to a waiting user request.
+  give way to a waiting user request. A request queued before a connection
+  attempt failed fails at once rather than waiting out its own deadline.
+* Then each exchange has its own limit: a command must be acknowledged (its
+  write response) within `ACK_TIMEOUT` of its write, or it fails as not
+  confirmed; a state read must answer within `READ_TIMEOUT`.
+* A command updates `state` as soon as it is acknowledged, then the state is
+  read back in the background, whether or not it was acknowledged. A newer
+  command cancels a read-back that hasn't started, so quick commands share one.
+  A read asked for while one is in progress shares it.
+* `exchange_ok` follows the last exchange: True after a success, False after
+  any failure (command, read, read-back, connection).
 * After `STUCK_AFTER` failed attempts in a row while the fan is still heard,
   a warning says the adapter or proxy may need a restart.
+* No connection starts within `RECONNECT_GAP` seconds of a link to the same fan
+  going down, however it went down (idle or requested disconnect, a failure,
+  an unexpected drop, a failed attempt) and whichever object connects next:
+  the time is kept per address for the whole process.
 
 Protocol note: the fan has no message number. A command's "ack" is the GATT
 write-response; the state notification/read-back that follows is a separate
@@ -42,6 +56,7 @@ import asyncio
 import contextlib
 import contextvars
 from collections.abc import AsyncIterator, Callable
+from dataclasses import replace
 from logging import getLogger
 from time import monotonic
 
@@ -51,18 +66,35 @@ from bleak.exc import BleakError
 
 from . import commands
 from .const import CMD_CHAR, NAME_PREFIX, STATE_CHAR, WIFI_STATUS, WIFI_STATUS_CHAR
-from .exceptions import DeviceBusy, NotConnected
+from .exceptions import CommandNotConfirmed, DeviceBusy, NotConnected
 from .state import FanDetails, FanState, decode_details, decode_notification, decode_state_string
 
 _LOGGER = getLogger(__name__)
 
 CONNECT_TIMEOUT = 5.0  # user request: get a turn and the link within this
+ACK_TIMEOUT = 5.0  # a command's write response, counted from its write
+READ_TIMEOUT = 5.0  # a state read (both characteristics), counted from its start
 CONNECT_ATTEMPTS = 1  # attempts per connection; the connect library's timeout ends one
 IDLE_DISCONNECT = 5.0  # seconds idle before dropping the link (non-persistent)
 CONNECT_SETTLE = 0.5  # pause after connecting before the first exchange
 STUCK_AFTER = 3  # failed attempts in a row, while heard, before a warning
+RECONNECT_GAP = 2.0  # seconds after a link to a fan goes down before connecting again
 IDENTIFY_BLINKS = 3  # identify: LED blinks
 IDENTIFY_INTERVAL = 0.6  # identify: seconds per half-blink
+
+# When a link to each fan (by address) last went down, for RECONNECT_GAP.
+_LINK_DOWN_AT: dict[str, float] = {}
+
+
+def _note_link_down(address: str) -> None:
+    _LINK_DOWN_AT[address.upper()] = monotonic()
+
+
+def _reconnect_wait(address: str) -> float:
+    """Seconds left before a new connection to this fan may start."""
+    down = _LINK_DOWN_AT.get(address.upper())
+    return 0.0 if down is None else max(0.0, down + RECONNECT_GAP - monotonic())
+
 
 # A user request's deadline for getting the link (see _operation).
 _link_deadline: contextvars.ContextVar[float | None] = contextvars.ContextVar(
@@ -104,6 +136,7 @@ def parse_advert_name(name: str | None) -> tuple[str, str] | None:
 
 StateCallback = Callable[[FanState], None]
 LinkCallback = Callable[[bool], None]
+ExchangeCallback = Callable[[bool], None]
 # Returns the adapter or proxy that heard the fan recently, or None if it
 # hasn't been heard recently (a failed attempt then isn't the proxy's fault).
 HeardRecently = Callable[[], str | None]
@@ -127,10 +160,12 @@ class AtombergFan:
         self.state: FanState | None = None
         self.details: FanDetails | None = None  # extra state-string fields
         self.last_read: float | None = None  # monotonic time of the last successful read
+        self.exchange_ok: bool | None = None  # did the last exchange succeed
 
         self._client: BleakClient | None = None
         self._callbacks: list[StateCallback] = []
         self._link_callbacks: list[LinkCallback] = []
+        self._exchange_callbacks: list[ExchangeCallback] = []
         self._link_up = False
         self._subscribed = False
 
@@ -144,6 +179,12 @@ class AtombergFan:
         self._link_task: asyncio.Task[BleakClient] | None = None
         self._link_waiters = 0
         self._link_failures = 0
+        self._connect_failed_at: float | None = None  # loop time of the last failed connect
+
+        # reads: one in flight is shared; one read-back after commands
+        self._read_future: asyncio.Future[FanState | None] | None = None
+        self._read_back: asyncio.Task[None] | None = None
+        self._read_back_started = False
 
         # link lifetime
         self._link_holds = 0
@@ -171,6 +212,21 @@ class AtombergFan:
         """Call cb(True) when the link opens and cb(False) when it closes."""
         self._link_callbacks.append(cb)
         return lambda: self._link_callbacks.remove(cb)
+
+    def add_exchange_callback(self, cb: ExchangeCallback) -> Callable[[], None]:
+        """Call cb(ok) when the last exchange's outcome changes."""
+        self._exchange_callbacks.append(cb)
+        return lambda: self._exchange_callbacks.remove(cb)
+
+    def _set_exchange_ok(self, ok: bool) -> None:
+        if ok == self.exchange_ok:
+            return
+        self.exchange_ok = ok
+        for cb in list(self._exchange_callbacks):
+            try:
+                cb(ok)
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("exchange callback failed")
 
     def _set_link(self, up: bool) -> None:
         if up == self._link_up:
@@ -200,6 +256,7 @@ class AtombergFan:
 
     def _on_disconnect(self, client: BleakClient) -> None:
         _LOGGER.debug("%s disconnected", self.address)
+        _note_link_down(self.address)
         if self._client is client:
             self._client = None
             self._subscribed = False
@@ -207,8 +264,14 @@ class AtombergFan:
 
     # ------------------------------------------------------------ operation
     @contextlib.asynccontextmanager
-    async def _operation(self, purpose: str, *, user: bool) -> AsyncIterator[None]:
-        """Run one exchange as a single operation. See module docstring."""
+    async def _operation(
+        self, purpose: str, *, user: bool, queued_at: float | None = None
+    ) -> AsyncIterator[None]:
+        """Run one exchange as a single operation. See module docstring.
+
+        ``queued_at``: when a command was asked for; if a connection attempt
+        failed since, it fails at once.
+        """
         if self._command_owner is not None and self._command_owner is asyncio.current_task():
             yield  # a step of the operation already in progress
             return
@@ -225,6 +288,11 @@ class AtombergFan:
                 token = _link_deadline.set(deadline)
                 try:
                     async with self._connect_lock:
+                        failed_at = self._connect_failed_at
+                        if queued_at is not None and failed_at is not None and failed_at >= queued_at:
+                            raise NotConnected(
+                                f"{self.address} could not be reached for an earlier request"
+                            )
                         await self._open_connection(purpose)
                         try:
                             yield
@@ -233,6 +301,9 @@ class AtombergFan:
                             _LOGGER.debug("%s: %s failed", self.address, purpose)
                             await self._cleanup_connection()
                             raise
+                except Exception:
+                    self._set_exchange_ok(False)
+                    raise
                 finally:
                     _link_deadline.reset(token)
         finally:
@@ -304,6 +375,7 @@ class AtombergFan:
             else:
                 reason = str(err) or type(err).__name__
             _LOGGER.debug("%s: failed to connect (%s): %s", self.address, purpose, reason)
+            self._connect_failed_at = asyncio.get_running_loop().time()
             raise NotConnected(f"could not connect to {self.address}: {reason}") from err
         finally:
             self._link_waiters -= 1
@@ -332,14 +404,20 @@ class AtombergFan:
         Callers wait on it (shielded); it is never cancelled here."""
         task = self._link_task
         if task is None or task.done():
-            task = asyncio.get_running_loop().create_task(
-                _raw_connect(self._device, self._on_disconnect)
-            )
+            task = asyncio.get_running_loop().create_task(self._link_attempt())
             task.add_done_callback(self._on_link_done)
             self._link_task = task
         else:
             _LOGGER.debug("%s: joining the connection attempt in progress", self.address)
         return task
+
+    async def _link_attempt(self) -> BleakClient:
+        """One connection attempt, after the reconnect gap (see module docstring)."""
+        wait = _reconnect_wait(self.address)
+        if wait > 0:
+            _LOGGER.debug("%s: waiting %.1f s after the last disconnect", self.address, wait)
+            await asyncio.sleep(wait)
+        return await _raw_connect(self._device, self._on_disconnect)
 
     def _on_link_done(self, task: asyncio.Task[BleakClient]) -> None:
         if task.cancelled():
@@ -347,6 +425,7 @@ class AtombergFan:
         error = task.exception()
         if error is not None:
             _LOGGER.debug("%s: connection attempt ended without a link: %r", self.address, error)
+            _note_link_down(self.address)  # the fan may have half set up a link
             self._note_link_failure()
             return
         if self._link_failures >= STUCK_AFTER:
@@ -356,7 +435,15 @@ class AtombergFan:
         # stopped waiting, nobody will use the link: close it.
         if self._link_waiters == 0:
             _LOGGER.debug("%s: connected after everyone stopped waiting; closing", self.address)
-            asyncio.get_running_loop().create_task(task.result().disconnect())
+            asyncio.get_running_loop().create_task(self._close_unused(task.result()))
+
+    async def _close_unused(self, client: BleakClient) -> None:
+        try:
+            await client.disconnect()
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("%s: error closing an unused link: %s", self.address, err)
+        finally:
+            _note_link_down(self.address)
 
     def _note_link_failure(self) -> None:
         """Count failed attempts while the fan is heard; warn once."""
@@ -396,6 +483,8 @@ class AtombergFan:
             await client.disconnect()
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug("%s: error closing the link: %s", self.address, err)
+        finally:
+            _note_link_down(self.address)
 
     async def _disconnect(self, reason: str) -> None:
         """Close the link. Caller holds _connect_lock."""
@@ -408,6 +497,7 @@ class AtombergFan:
         except (BleakError, OSError) as err:
             _LOGGER.debug("%s: error disconnecting: %s", self.address, err)
         finally:
+            _note_link_down(self.address)
             if self._client is client:
                 self._client = None
                 self._subscribed = False
@@ -466,96 +556,226 @@ class AtombergFan:
 
     # ------------------------------------------------------------- commands
     async def _write(self, payload: bytes) -> None:
-        if self._client is None:
+        """Send one command; it counts as acknowledged when its write
+        response arrives within ACK_TIMEOUT. Never retried."""
+        client = self._client
+        if client is None:
             raise NotConnected(f"{self.address} not connected")
         _LOGGER.debug("%s >> %s", self.address, payload.decode(errors="replace"))
-        # ack == write-response; state read-back is separate (never fails this)
-        await self._client.write_gatt_char(CMD_CHAR, payload, response=True)
+        try:
+            await asyncio.wait_for(
+                client.write_gatt_char(CMD_CHAR, payload, response=True), ACK_TIMEOUT
+            )
+        except (TimeoutError, asyncio.TimeoutError) as err:
+            _LOGGER.warning(
+                "%s: %s was not acknowledged within %g s",
+                self.address, payload.decode(errors="replace"), ACK_TIMEOUT,
+            )
+            raise CommandNotConfirmed(f"{self.address} didn't acknowledge the command") from err
+        except Exception as err:
+            _LOGGER.warning(
+                "%s: %s could not be sent: %s", self.address, payload.decode(errors="replace"), err
+            )
+            raise CommandNotConfirmed(f"{self.address}: the command could not be sent") from err
+        self._set_exchange_ok(True)
 
     async def _read(self, char: str) -> bytes:
-        if self._client is None:
+        client = self._client
+        if client is None:
             raise NotConnected(f"{self.address} not connected")
-        data = bytes(await self._client.read_gatt_char(char))
+        data = bytes(await client.read_gatt_char(char))
         _LOGGER.debug("%s << read %s: %s", self.address, char[:8], data.hex())
         return data
+
+    async def _command(
+        self, purpose: str, payload: bytes, applied: dict[str, object], *, user: bool
+    ) -> None:
+        """Send one command; on its acknowledgement, show its effect in
+        ``state`` (``applied``: the fields it sets). The state is then read
+        back in the background, acknowledged or not, once the command was
+        sent (a failed connect sends nothing)."""
+        queued_at = asyncio.get_running_loop().time()
+        self._cancel_read_back()  # out of date once this is sent
+        sent = False
+        try:
+            async with self._operation(purpose, user=user, queued_at=queued_at):
+                sent = True
+                await self._write(payload)
+                if self.state is not None:
+                    self._emit(replace(self.state, **applied))  # type: ignore[arg-type]
+        finally:
+            if sent:
+                self._schedule_read_back()
 
     # Each command is built before its operation starts, so a bad value is
     # refused without touching the link.
     async def set_power(self, on: bool, *, user: bool = True) -> None:
-        payload = commands.set_power(on)
-        async with self._operation("power", user=user):
-            await self._write(payload)
+        await self._command("power", commands.set_power(on), {"power": on}, user=user)
 
     async def set_speed(self, speed: int, *, user: bool = True) -> None:
         payload = commands.set_speed(speed)  # also powers on if off
-        async with self._operation("speed", user=user):
-            await self._write(payload)
+        await self._command(
+            "speed", payload, {"speed": speed, "power": True, "boost": speed == 6}, user=user
+        )
 
     async def set_led(self, on: bool, *, user: bool = True) -> None:
-        payload = commands.set_led(on)
-        async with self._operation("led", user=user):
-            await self._write(payload)
+        await self._command("led", commands.set_led(on), {"led": on}, user=user)
 
     async def set_sleep(self, on: bool, *, user: bool = True) -> None:
-        payload = commands.set_sleep(on)
-        async with self._operation("sleep", user=user):
-            await self._write(payload)
+        await self._command("sleep", commands.set_sleep(on), {"sleep": on}, user=user)
 
     async def set_timer_hours(self, hours: int, *, user: bool = True) -> None:
         payload = commands.set_timer_hours(hours)
-        async with self._operation("timer", user=user):
-            await self._write(payload)
+        await self._command("timer", payload, {"timer_hours": hours}, user=user)
 
     async def identify(
         self, blinks: int = IDENTIFY_BLINKS, *, user: bool = True
     ) -> None:
         """Blink the speed LEDs, then leave them as they were.
 
-        Runs as one operation, so no other command lands mid-blink.
+        Runs as one operation, from reading the LED's setting to putting it
+        back, so no other command lands in between. The LED is put back from
+        a ``finally``, shielded, so a cancelled or failed blink still leaves
+        it as it was; a failure to put it back is only logged.
         """
-        async with self._operation("identify", user=user):
-            state = await self.async_refresh(user=user)
+        queued_at = asyncio.get_running_loop().time()
+        self._cancel_read_back()
+        async with self._operation("identify", user=user, queued_at=queued_at):
+            state = await self._refresh("identify", user=user)
             original = state.led if state is not None else False
+            led_now = original
             try:
                 for _ in range(blinks):
+                    led_now = not original  # before the write: it may act unacknowledged
                     await self._write(commands.set_led(not original))
                     await asyncio.sleep(IDENTIFY_INTERVAL)
                     await self._write(commands.set_led(original))
+                    led_now = original
                     await asyncio.sleep(IDENTIFY_INTERVAL)
-            except asyncio.CancelledError:
-                with contextlib.suppress(Exception):
-                    await self._write(commands.set_led(original))
-                raise
+            finally:
+                if led_now != original:
+                    await self._put_led_back(original)
+
+    async def _put_led_back(self, original: bool) -> None:
+        try:
+            await asyncio.shield(self._write(commands.set_led(original)))
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:  # noqa: BLE001 - keep the reason identify ended
+            _LOGGER.warning("%s: could not put the LEDs back: %s", self.address, err)
 
     # ---------------------------------------------------------------- reads
     async def async_refresh(self, *, user: bool = False) -> FanState | None:
         """Read the state and update `state` and `details`.
 
-        The state string gives the series and the extra fields; the 4-byte
-        state gives the flags and the timer, which the string lacks. A
+        A read asked for while one is in progress shares it; someone waiting
+        (``user``) gets an answer within CONNECT_TIMEOUT + READ_TIMEOUT. A
         background read gives way to a user request waiting for its turn.
         """
-        async with self._operation("read" if user else "background read", user=user):
-            if not user and self._user_waiting:
+        return await self._refresh("read" if user else "background read", user=user)
+
+    async def _refresh(
+        self, purpose: str, *, user: bool, on_start: Callable[[], None] | None = None
+    ) -> FanState | None:
+        if self._command_owner is not None and self._command_owner is asyncio.current_task():
+            return await self._read_now(purpose, user=user)  # a step of an operation
+        current = self._read_future
+        if current is not None and not current.done():
+            try:
+                if not user:
+                    return await asyncio.shield(current)
+                return await asyncio.wait_for(
+                    asyncio.shield(current), CONNECT_TIMEOUT + READ_TIMEOUT
+                )
+            except (TimeoutError, asyncio.TimeoutError) as err:
+                raise NotConnected(f"{self.address}: still reading") from err
+            except asyncio.CancelledError:
+                task = asyncio.current_task()
+                if not current.cancelled() or (task is not None and task.cancelling()):
+                    raise
+                # The shared read was dropped before it started (a read-back a
+                # newer command replaced): read now instead.
+        future: asyncio.Future[FanState | None] = asyncio.get_running_loop().create_future()
+        # A failure counts as seen even if nobody shared the read.
+        future.add_done_callback(lambda f: f.cancelled() or f.exception())
+        self._read_future = future
+        try:
+            result = await self._read_now(purpose, user=user, on_start=on_start)
+        except asyncio.CancelledError:
+            future.cancel()
+            raise
+        except BaseException as err:
+            future.set_exception(err)
+            raise
+        future.set_result(result)
+        return result
+
+    async def _read_now(
+        self, purpose: str, *, user: bool, on_start: Callable[[], None] | None = None
+    ) -> FanState | None:
+        async with self._operation(purpose, user=user):
+            if on_start is not None:
+                on_start()
+            if purpose == "background read" and self._user_waiting:
                 _LOGGER.debug("%s: background read gives way to a user request", self.address)
                 return self.state
-            text = (await self._read(STATE_CHAR)).decode(errors="ignore")
-            details = decode_details(text)
-            if details is not None:
-                self.details = details
-            if self.series is None:
-                text_state = decode_state_string(text)
-                if text_state is not None:
-                    self.series = text_state.series
-            st = decode_notification(await self._read(CMD_CHAR))
-            self.last_read = monotonic()
-            if st is not None:
-                self._emit(st)
-            return st
+            try:
+                return await asyncio.wait_for(self._read_state(), READ_TIMEOUT)
+            except (TimeoutError, asyncio.TimeoutError) as err:
+                _LOGGER.debug("%s: %s got no reply within %g s", self.address, purpose, READ_TIMEOUT)
+                raise NotConnected(
+                    f"{self.address}: no reply within {READ_TIMEOUT:g} s"
+                ) from err
+
+    async def _read_state(self) -> FanState | None:
+        """The state string (series and extra details), then the 4-byte
+        state (flags and timer, which the string lacks)."""
+        text = (await self._read(STATE_CHAR)).decode(errors="ignore")
+        details = decode_details(text)
+        if details is not None:
+            self.details = details
+        if self.series is None:
+            text_state = decode_state_string(text)
+            if text_state is not None:
+                self.series = text_state.series
+        st = decode_notification(await self._read(CMD_CHAR))
+        self.last_read = monotonic()
+        self._set_exchange_ok(True)
+        if st is not None:
+            self._emit(st)
+        return st
+
+    # ------------------------------------------------------------ read-back
+    def _schedule_read_back(self) -> None:
+        """Read the state back in the background after a command."""
+        self._cancel_read_back()
+        self._read_back_started = False
+        self._read_back = asyncio.get_running_loop().create_task(self._run_read_back())
+
+    def _cancel_read_back(self) -> None:
+        """Drop a read-back that hasn't started: a newer command replaces it.
+        One that has started finishes (cancelling it would close the link)."""
+        task = self._read_back
+        if task is not None and not task.done() and not self._read_back_started:
+            task.cancel()
+
+    async def _run_read_back(self) -> None:
+        def _started() -> None:
+            self._read_back_started = True
+
+        try:
+            await self._refresh("read-back", user=False, on_start=_started)
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:  # noqa: BLE001 - shown as exchange_ok False
+            _LOGGER.warning("%s: reading the state back after a command failed: %s", self.address, err)
 
     async def read_wifi_status(self, *, user: bool = False) -> str | None:
         async with self._operation("wifi status", user=user):
-            raw = await self._read(WIFI_STATUS_CHAR)
+            try:
+                raw = await asyncio.wait_for(self._read(WIFI_STATUS_CHAR), READ_TIMEOUT)
+            except (TimeoutError, asyncio.TimeoutError) as err:
+                raise NotConnected(f"{self.address}: no reply within {READ_TIMEOUT:g} s") from err
             try:
                 return WIFI_STATUS.get(int(raw.decode(errors="ignore").strip()))
             except (ValueError, IndexError):
