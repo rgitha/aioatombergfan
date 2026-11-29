@@ -625,3 +625,19 @@ async def test_exchange_ok_follows_the_last_exchange(fake_fan, monkeypatch):
     monkeypatch.setattr(devmod, "_raw_connect", real)
     await fan.async_refresh()
     assert seen == [True, False, True]
+
+
+async def test_acknowledged_command_is_not_a_report_from_the_fan(fake_fan):
+    fan, _client = fake_fan
+    await fan.async_refresh()
+    reports, commands = [], []
+    fan.add_callback(reports.append)
+    fan.add_command_callback(commands.append)
+    last_read = fan.last_read
+    await fan.set_speed(3)
+    assert commands == [{"speed": 3, "power": True, "boost": False}]
+    assert reports == []  # not a report: no state callback
+    assert (fan.state.speed, fan.state.power, fan.state.led) == (3, True, False)
+    assert fan.last_read == last_read
+    await fan._read_back
+    assert len(reports) == 1  # the read-back is a report
