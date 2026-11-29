@@ -26,8 +26,11 @@ Connection model:
 * Then each exchange has its own limit: a command must be acknowledged (its
   write response) within `ACK_TIMEOUT` of its write, or it fails as not
   confirmed; a state read must answer within `READ_TIMEOUT`.
-* A command updates `state` as soon as it is acknowledged, then the state is
-  read back in the background, whether or not it was acknowledged. A newer
+* A command updates its own fields of `state` as soon as it is acknowledged,
+  and calls the command callbacks with just those fields (not the state
+  callbacks, which mean the fan reported its state: a read or a
+  notification). The state is then read back in the background, whether or
+  not it was acknowledged. A newer
   command cancels a read-back that hasn't started, so quick commands share one.
   A read asked for while one is in progress shares it.
 * `exchange_ok` follows the last exchange: True after a success, False after
@@ -137,6 +140,7 @@ def parse_advert_name(name: str | None) -> tuple[str, str] | None:
 StateCallback = Callable[[FanState], None]
 LinkCallback = Callable[[bool], None]
 ExchangeCallback = Callable[[bool], None]
+CommandCallback = Callable[[dict[str, object]], None]
 # Returns the adapter or proxy that heard the fan recently, or None if it
 # hasn't been heard recently (a failed attempt then isn't the proxy's fault).
 HeardRecently = Callable[[], str | None]
@@ -166,6 +170,7 @@ class AtombergFan:
         self._callbacks: list[StateCallback] = []
         self._link_callbacks: list[LinkCallback] = []
         self._exchange_callbacks: list[ExchangeCallback] = []
+        self._command_callbacks: list[CommandCallback] = []
         self._link_up = False
         self._subscribed = False
 
@@ -213,6 +218,12 @@ class AtombergFan:
         self._link_callbacks.append(cb)
         return lambda: self._link_callbacks.remove(cb)
 
+    def add_command_callback(self, cb: CommandCallback) -> Callable[[], None]:
+        """Call cb(fields) when a command is acknowledged: the fields of
+        `state` it set (e.g. {"power": True}). Not a report from the fan."""
+        self._command_callbacks.append(cb)
+        return lambda: self._command_callbacks.remove(cb)
+
     def add_exchange_callback(self, cb: ExchangeCallback) -> Callable[[], None]:
         """Call cb(ok) when the last exchange's outcome changes."""
         self._exchange_callbacks.append(cb)
@@ -247,6 +258,17 @@ class AtombergFan:
                 cb(state)
             except Exception:  # noqa: BLE001
                 _LOGGER.exception("state callback failed")
+
+    def _apply_command(self, fields: dict[str, object]) -> None:
+        """An acknowledged command: set its fields in the known state."""
+        if self.state is None:
+            return
+        self.state = replace(self.state, **fields)  # type: ignore[arg-type]
+        for cb in list(self._command_callbacks):
+            try:
+                cb(fields)
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("command callback failed")
 
     def _on_notify(self, _char: object, data: bytearray) -> None:
         _LOGGER.debug("%s << notify %s", self.address, bytes(data).hex())
@@ -590,8 +612,8 @@ class AtombergFan:
     async def _command(
         self, purpose: str, payload: bytes, applied: dict[str, object], *, user: bool
     ) -> None:
-        """Send one command; on its acknowledgement, show its effect in
-        ``state`` (``applied``: the fields it sets). The state is then read
+        """Send one command; on its acknowledgement, set its fields in
+        ``state`` (``applied``) and call the command callbacks. The state is then read
         back in the background, acknowledged or not, once the command was
         sent (a failed connect sends nothing)."""
         queued_at = asyncio.get_running_loop().time()
@@ -601,8 +623,7 @@ class AtombergFan:
             async with self._operation(purpose, user=user, queued_at=queued_at):
                 sent = True
                 await self._write(payload)
-                if self.state is not None:
-                    self._emit(replace(self.state, **applied))  # type: ignore[arg-type]
+                self._apply_command(applied)
         finally:
             if sent:
                 self._schedule_read_back()
