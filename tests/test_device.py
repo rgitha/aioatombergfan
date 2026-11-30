@@ -14,23 +14,54 @@ async def test_command_connects_and_writes_without_subscribing(fake_fan):
     assert client.notify_handler is None  # connect-on-demand never subscribes
 
 
-async def test_persistent_subscribes_once_and_follows_notifications(make_fan):
-    fan, client = make_fan(persistent=True)
-    subscribes = 0
-    real = client.start_notify
-
-    async def _counting(uuid, handler):
-        nonlocal subscribes
-        subscribes += 1
-        await real(uuid, handler)
-
-    client.start_notify = _counting
+async def test_persistent_subscribes_once_through_a_proxy(make_fan):
+    fan, client = make_fan(persistent=True, proxy=True)
     await fan.set_speed(3)
     await fan.set_led(True)
-    assert subscribes == 1
+    assert client.proxy_api.notify_starts == [0x10]  # once, on the state characteristic
     # notification from the fake fan updated live state
     assert fan.state is not None and fan.state.speed == 3 and fan.state.power
     await fan.async_shutdown()
+
+
+async def test_persistent_without_a_proxy_never_subscribes(make_fan):
+    fan, client = make_fan(persistent=True)
+    await fan.set_speed(3)
+    assert fan.connected
+    assert client.notify_handler is None  # nothing that needs a CCCD write
+    await fan.async_shutdown()
+
+
+async def test_proxy_switches_off_service_changed_on_connect(make_fan):
+    fan, client = make_fan(proxy=True)
+    await fan.set_speed(3)
+    assert client.proxy_api.descriptor_writes == [(0x05, b"\x00\x00")]
+    assert client.service_changed_cccd == b"\x00\x00"
+
+
+async def test_proxy_leaves_service_changed_alone_when_already_off(make_fan):
+    fan, client = make_fan(proxy=True)
+    client.service_changed_cccd = b"\x00\x00"
+    await fan.set_speed(3)
+    assert client.proxy_api.descriptor_writes == []
+
+
+async def test_failed_service_changed_switch_off_only_warns(make_fan, caplog):
+    fan, client = make_fan(proxy=True)
+
+    async def _broken_write(*_args):
+        raise TimeoutError
+
+    client.proxy_api.bluetooth_gatt_write_descriptor = _broken_write
+    await fan.set_speed(3)
+    assert client.writes == [b'{"speed":3}']  # the command still went through
+    assert "could not switch off Service Changed" in caplog.text
+
+
+async def test_without_a_proxy_service_changed_is_not_touched(fake_fan):
+    fan, client = fake_fan
+    await fan.set_speed(3)
+    assert client.service_changed_cccd == b"\x02\x00"
 
 
 async def test_idle_disconnect_after_operation(fake_fan):
@@ -131,12 +162,12 @@ async def test_one_attempt_per_connection(monkeypatch):
 async def test_failure_after_connecting_closes_the_link(make_fan):
     from aioatombergfan.device import BleakError
 
-    fan, client = make_fan(persistent=True)
+    fan, client = make_fan(persistent=True, proxy=True)
 
-    async def _broken_notify(_uuid, _handler):
+    async def _broken_notify(*_args):
         raise BleakError("notify failed")
 
-    client.start_notify = _broken_notify
+    client.proxy_api.bluetooth_gatt_start_notify = _broken_notify
     with pytest.raises(BleakError):
         await fan.set_power(True)
     assert not client.is_connected and not fan.connected
