@@ -11,6 +11,62 @@ class FakeBLEDevice:
         self.name = name
 
 
+class FakeDescriptor:
+    def __init__(self, handle):
+        self.handle = handle
+
+
+class FakeCharacteristic:
+    def __init__(self, handle, descriptors=None):
+        self.handle = handle
+        self._descriptors = descriptors or {}
+
+    def get_descriptor(self, uuid):
+        return self._descriptors.get(uuid)
+
+
+class FakeServices:
+    def __init__(self):
+        from aioatombergfan.const import CMD_CHAR
+        from aioatombergfan.device import CCCD_UUID, SERVICE_CHANGED_UUID
+
+        self.cccd = FakeDescriptor(0x05)
+        self._chars = {
+            CMD_CHAR: FakeCharacteristic(0x10),
+            SERVICE_CHANGED_UUID: FakeCharacteristic(0x04, {CCCD_UUID: self.cccd}),
+        }
+
+    def get_characteristic(self, uuid):
+        return self._chars.get(uuid)
+
+
+class FakeProxyApi:
+    """The aioesphomeapi calls device.py makes through a proxy."""
+
+    def __init__(self, client):
+        self._client = client
+        self.notify_starts: list[int] = []
+        self.descriptor_writes: list[tuple[int, bytes]] = []
+
+    async def bluetooth_gatt_start_notify(self, _address, handle, on_data):
+        self.notify_starts.append(handle)
+        self._client.notify_handler = lambda _sender, data: on_data(handle, bytes(data))
+        return lambda: None
+
+    async def bluetooth_gatt_write_descriptor(self, _address, handle, data, _timeout):
+        self.descriptor_writes.append((handle, bytes(data)))
+        self._client.service_changed_cccd = bytes(data)
+
+
+class FakeProxyBackend:
+    """The bleak-esphome backend internals device.py looks for."""
+
+    def __init__(self, client):
+        self._client = FakeProxyApi(client)
+        self._address_as_int = 0x34CDB0C8CD26
+        self._notify_cancels: dict = {}
+
+
 class FakeClient:
     """Minimal stand-in for BleakClient covering what device.py uses."""
 
@@ -28,6 +84,17 @@ class FakeClient:
         self.writes: list[bytes] = []
         self.reads: list[str] = []
         self.notify_handler = None
+        self.services = FakeServices()
+        self.service_changed_cccd = b"\x02\x00"  # the stack switched it on
+        self._backend = None  # a FakeProxyBackend when through a proxy
+
+    @property
+    def proxy_api(self):
+        return self._backend._client
+
+    async def read_gatt_descriptor(self, desc):
+        assert desc is self.services.cccd
+        return bytearray(self.service_changed_cccd)
 
     async def connect(self):
         if self.connect_delay:
@@ -38,9 +105,6 @@ class FakeClient:
         self.is_connected = False
         if self._cb:
             self._cb(self)
-
-    async def start_notify(self, _uuid, handler):
-        self.notify_handler = handler
 
     async def write_gatt_char(self, _uuid, data, response=True):
         self.writes.append(bytes(data))
@@ -61,12 +125,16 @@ class FakeClient:
 def make_fan(monkeypatch):
     """Factory: build an AtombergFan wired to a FakeClient, with fast timings.
 
-    Returns a callable ``make(persistent=False, series="R1") -> (fan, client)``.
+    Returns a callable
+    ``make(persistent=False, series="R1", proxy=False) -> (fan, client)``;
+    with proxy, the link looks like one through an ESPHome proxy.
     """
     from aioatombergfan import device as devmod
 
-    def _make(persistent: bool = False, series: str | None = "R1"):
+    def _make(persistent: bool = False, series: str | None = "R1", proxy: bool = False):
         client = FakeClient()
+        if proxy:
+            client._backend = FakeProxyBackend(client)
 
         async def _fake_raw_connect(dev, on_disconnect):
             client._cb = on_disconnect

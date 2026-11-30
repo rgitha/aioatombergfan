@@ -46,8 +46,17 @@ Protocol note: the fan has no message number. A command's "ack" is the GATT
 write-response; the state notification/read-back that follows is a separate
 concern and never fails the command.
 
-`persistent=True` keeps the link open (no idle disconnect) and subscribes to
-notifications, so every change (the remote included) arrives at once. Default
+No subscription is left on the fan: it never frees a subscription still on
+when a link ends (it locks up after 6-11 of them, until power-cycled), and it
+sends notifications without one anyway. Through an ESPHome proxy, the Service
+Changed indications the proxy's stack switches on are switched off again right
+after each link comes up, and persistent links get notifications by asking the
+proxy to forward them (nothing written to the fan). Through BlueZ, which
+switches Service Changed on for every link and won't let applications write a
+CCCD, neither is possible: no notifications there.
+
+`persistent=True` keeps the link open (no idle disconnect); through a proxy,
+every change (the remote included) arrives at once. Default
 is connect-on-demand, which only reads: on an R1, after six connections that
 each subscribed, the fan stopped answering the subscription write until it was
 power-cycled, as if it never frees a subscription when a link closes.
@@ -61,6 +70,7 @@ import contextvars
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from logging import getLogger
+from typing import Any
 from time import monotonic
 
 from bleak import BleakClient
@@ -84,6 +94,9 @@ STUCK_AFTER = 3  # failed attempts in a row, while heard, before a warning
 RECONNECT_GAP = 2.0  # seconds after a link to a fan goes down before connecting again
 IDENTIFY_BLINKS = 3  # identify: LED blinks
 IDENTIFY_INTERVAL = 0.6  # identify: seconds per half-blink
+
+SERVICE_CHANGED_UUID = "00002a05-0000-1000-8000-00805f9b34fb"
+CCCD_UUID = "00002902-0000-1000-8000-00805f9b34fb"
 
 # When a link to each fan (by address) last went down, for RECONNECT_GAP.
 _LINK_DOWN_AT: dict[str, float] = {}
@@ -415,6 +428,7 @@ class AtombergFan:
             if not client.is_connected:
                 raise NotConnected(f"{self.address} disconnected right after connecting")
             _LOGGER.debug("%s: connected", self.address)
+            await self._switch_off_service_changed(client)
             await self._ensure_subscribed()
         except BaseException:
             # Cancellation included: never leave the fan connected.
@@ -481,13 +495,73 @@ class AtombergFan:
                 self.address, self._link_failures, route,
             )
 
+    @staticmethod
+    def _proxy_backend(client: BleakClient) -> tuple[Any, int, dict[int, Any]] | None:
+        """The ESPHome proxy API behind this link, or None (e.g. BlueZ).
+        Uses bleak-esphome internals, as aer_smartmatic does."""
+        backend = getattr(client, "_backend", None)
+        api = getattr(backend, "_client", None)
+        address = getattr(backend, "_address_as_int", None)
+        cancels = getattr(backend, "_notify_cancels", None)
+        if (
+            api is None
+            or not isinstance(address, int)
+            or not isinstance(cancels, dict)
+            or not hasattr(api, "bluetooth_gatt_start_notify")
+        ):
+            return None
+        return api, address, cancels
+
+    async def _switch_off_service_changed(self, client: BleakClient) -> None:
+        """Through a proxy: switch off the Service Changed indications its
+        stack switched on, so no subscription is left if the link drops."""
+        proxy = self._proxy_backend(client)
+        if proxy is None:
+            _LOGGER.debug("%s: not through a proxy: Service Changed left as the stack set it", self.address)
+            return
+        api, address, _cancels = proxy
+        char = client.services.get_characteristic(SERVICE_CHANGED_UUID)
+        desc = char.get_descriptor(CCCD_UUID) if char is not None else None
+        if desc is None:
+            _LOGGER.debug("%s: no Service Changed CCCD", self.address)
+            return
+        try:
+            before = bytes(await asyncio.wait_for(client.read_gatt_descriptor(desc), READ_TIMEOUT))
+            if not any(before):
+                _LOGGER.debug("%s: Service Changed indications already off", self.address)
+                return
+            # bleak refuses CCCD writes; write it through the proxy, as
+            # bleak-esphome's own start_notify does.
+            await api.bluetooth_gatt_write_descriptor(address, desc.handle, b"\x00\x00", ACK_TIMEOUT)
+            after = bytes(await asyncio.wait_for(client.read_gatt_descriptor(desc), READ_TIMEOUT))
+            _LOGGER.debug(
+                "%s: Service Changed indications switched off (%s -> %s)",
+                self.address, before.hex(), after.hex(),
+            )
+        except Exception as err:  # noqa: BLE001 - never fails the exchange it precedes
+            _LOGGER.warning("%s: could not switch off Service Changed indications: %r", self.address, err)
+
     async def _ensure_subscribed(self) -> None:
-        """Subscribe once per link, only when persistent (see module docstring)."""
+        """Persistent links only: ask the proxy to forward the state
+        notifications (nothing is written to the fan). Not through BlueZ,
+        whose notifications need a CCCD write."""
         client = self._client
         if not self.persistent or self._subscribed or client is None:
             return
-        _LOGGER.debug("%s: subscribing to notifications", self.address)
-        await client.start_notify(CMD_CHAR, self._on_notify)
+        proxy = self._proxy_backend(client)
+        if proxy is None:
+            _LOGGER.debug("%s: not through a proxy: no notifications", self.address)
+            self._subscribed = True
+            return
+        api, address, cancels = proxy
+        char = client.services.get_characteristic(CMD_CHAR)
+        if char is None:
+            raise NotConnected(f"{self.address}: state characteristic not found")
+        if char.handle not in cancels:
+            _LOGGER.debug("%s: asking the proxy to forward notifications", self.address)
+            cancels[char.handle] = await api.bluetooth_gatt_start_notify(
+                address, char.handle, lambda _handle, data: self._on_notify(None, bytearray(data))
+            )
         if self._client is not client or not client.is_connected:
             raise NotConnected(f"{self.address} disconnected during notification setup")
         self._subscribed = True

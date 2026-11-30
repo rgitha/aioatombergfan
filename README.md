@@ -45,15 +45,20 @@ asyncio.run(main())
   setting; the fan ignores a command that carries two. `set_speed` powers the fan on if it
   was off.
 - Connect-on-demand by default: the link opens for an operation, reads the state and closes
-  after a short idle period. It doesn't subscribe to notifications: the fan stops answering
-  subscription requests after a few links that each subscribed, until it's power-cycled.
+  after a short idle period. It doesn't subscribe to notifications.
+- The fan never frees a subscription that is still on when a link closes. After a few of
+  them it stops answering until it's power-cycled. Bluetooth stacks switch on Service
+  Changed indications on every connection, which counts as one. Through an ESPHome proxy
+  they are switched off right after connecting. BlueZ (a local adapter) doesn't allow
+  that, so a fan used through one can stop answering after a few connections.
 - A command someone is waiting for gets 5 seconds for a turn and the link, then 5 seconds
   for its acknowledgement (the write response); a read gets 5 seconds to answer. A command
   updates the state on its acknowledgement, and the state is read back in the background.
 - A new connection never starts within 2 seconds of a link to the same fan going down, however
   it went down and whatever starts the next one.
-- Pass `persistent=True` for an always-open link: it subscribes once, so every change,
-  including those made with the physical remote, arrives at once.
+- Pass `persistent=True` for an always-open link. Through an ESPHome proxy it asks the
+  proxy to forward the fan's notifications, so every change, including those made with the
+  physical remote, arrives at once. Through BlueZ there are no notifications.
 
 ## Limits
 - **Untested:** whether the fan accepts a second BLE connection while one is open. If your
