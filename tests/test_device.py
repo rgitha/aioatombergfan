@@ -64,6 +64,31 @@ async def test_without_a_proxy_service_changed_is_not_touched(fake_fan):
     assert client.service_changed_cccd == b"\x02\x00"
 
 
+class UnknownBackend:
+    """A remote backend without the ESPHome proxy internals."""
+
+
+async def test_unusable_proxy_is_reported_once(make_fan, caplog):
+    fan, client = make_fan(persistent=True)
+    client._backend = UnknownBackend()
+    await fan.set_speed(3)
+    await fan.async_disconnect()
+    await fan.set_speed(4)
+    errors = [r for r in caplog.records if r.levelname == "ERROR"]
+    assert len(errors) == 1 and "UnknownBackend" in errors[0].getMessage()
+    assert client.service_changed_cccd == b"\x02\x00"  # handled like an adapter
+    assert client.notify_handler is None
+    await fan.async_shutdown()
+
+
+async def test_local_adapter_is_not_reported(make_fan, caplog):
+    fan, client = make_fan(persistent=True)
+    client._backend = type("BleakClientBlueZDBus", (), {"__module__": "bleak.backends.bluezdbus.client"})()
+    await fan.set_speed(3)
+    assert not [r for r in caplog.records if r.levelname == "ERROR"]
+    await fan.async_shutdown()
+
+
 async def test_idle_disconnect_after_operation(fake_fan):
     fan, client = fake_fan
     await fan.set_power(True)
