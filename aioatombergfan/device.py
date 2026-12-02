@@ -100,6 +100,9 @@ CCCD_UUID = "00002902-0000-1000-8000-00805f9b34fb"
 
 # When a link to each fan (by address) last went down, for RECONNECT_GAP.
 _LINK_DOWN_AT: dict[str, float] = {}
+# Fans already reported as connected through a backend that should be an
+# ESPHome proxy but can't be used as one: reported once per run.
+_UNUSABLE_PROXY_REPORTED: set[str] = set()
 
 
 def _note_link_down(address: str) -> None:
@@ -495,11 +498,17 @@ class AtombergFan:
                 self.address, self._link_failures, route,
             )
 
-    @staticmethod
-    def _proxy_backend(client: BleakClient) -> tuple[Any, int, dict[int, Any]] | None:
+    def _proxy_backend(self, client: BleakClient) -> tuple[Any, int, dict[int, Any]] | None:
         """The ESPHome proxy API behind this link, or None (e.g. BlueZ).
-        Uses bleak-esphome internals, as aer_smartmatic does."""
+        Uses bleak-esphome internals, as aer_smartmatic does.
+
+        A link through anything but bleak's own backends (a local adapter)
+        is a remote one, i.e. a proxy. If its internals aren't found, the
+        link is handled like an adapter's and an error is logged once,
+        since the fan may then stop responding."""
         backend = getattr(client, "_backend", None)
+        if backend is None or type(backend).__module__.startswith("bleak.backends."):
+            return None
         api = getattr(backend, "_client", None)
         address = getattr(backend, "_address_as_int", None)
         cancels = getattr(backend, "_notify_cancels", None)
@@ -509,6 +518,14 @@ class AtombergFan:
             or not isinstance(cancels, dict)
             or not hasattr(api, "bluetooth_gatt_start_notify")
         ):
+            if self.address.upper() not in _UNUSABLE_PROXY_REPORTED:
+                _UNUSABLE_PROXY_REPORTED.add(self.address.upper())
+                _LOGGER.error(
+                    "%s: connected through %s, which this version can't use as an "
+                    "ESPHome proxy. The fan may stop responding after a few "
+                    "connections and live updates are off. Please report this.",
+                    self.address, type(backend).__name__,
+                )
             return None
         return api, address, cancels
 
