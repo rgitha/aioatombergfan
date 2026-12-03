@@ -8,31 +8,49 @@ Connection model:
 * Connecting and disconnecting run under one `_connect_lock`, so a connect
   never overlaps a disconnect. The exchange itself also holds it, so the idle
   disconnect can't close the link mid-exchange.
-* One connection attempt runs at a time (`CONNECT_ATTEMPTS`), as its own task
-  that is never cut short: callers wait on it, shielded, for as long as they
-  can, and the connect library's own timeout ends a failing one. A link that
-  comes up after everyone stopped waiting is closed.
+* One connection attempt runs at a time (`CONNECT_ATTEMPTS`), as its own task:
+  callers wait on it, shielded, for as long as they can, and the connect
+  library's own timeout ends a failing one. The attempt includes setting the
+  link up: `CONNECT_SETTLE`, then (through a proxy) switching Service Changed
+  off. A link that comes up after everyone stopped waiting is closed, set up
+  like any other first, so it leaves no subscription behind.
 * Once the link is up, any failure (cancellation included) closes it again,
   so a failed attempt never leaves the fan connected. The same goes for an
   exchange that fails: its link is closed at once, never reused.
-* The link is closed `IDLE_DISCONNECT` seconds after the last operation. The
-  idle disconnect takes the connect lock and rechecks that no operation
-  started meanwhile.
-* A user request gets a deadline: it must get its turn and the link within
-  `CONNECT_TIMEOUT` of the request, or fail (`DeviceBusy` / `NotConnected`)
-  rather than go out late. Background reads wait for the whole attempt, and
-  give way to a waiting user request. A request queued before a connection
-  attempt failed fails at once rather than waiting out its own deadline.
+* A connect-on-demand link is closed as soon as an operation ends, unless
+  another operation is already waiting for its turn: that one uses the link
+  and closes it when it ends. The close takes the connect lock and rechecks
+  that no operation started or queued meanwhile.
+* A user request gets a deadline: it must get its turn and the link, set up
+  (forwarding included), within `CONNECT_TIMEOUT` of the request, or fail
+  (`DeviceBusy` / `NotConnected`) rather than go out late; the attempt goes
+  on, and a later request can join it. A background exchange waits for its
+  turn, then gets `BACKGROUND_CONNECT_TIMEOUT` for the link, set up; if it
+  is the only one waiting (no user request queued either) and the link
+  isn't up by then, the attempt is cancelled, which also stops the connect
+  library's retries. Background
+  reads give way to a waiting user request. A request queued before a
+  connection attempt failed fails at once rather than waiting out its own
+  deadline.
 * Then each exchange has its own limit: a command must be acknowledged (its
   write response) within `ACK_TIMEOUT` of its write, or it fails as not
   confirmed; a state read must answer within `READ_TIMEOUT`.
 * A command updates its own fields of `state` as soon as it is acknowledged,
   and calls the command callbacks with just those fields (not the state
   callbacks, which mean the fan reported its state: a read or a
-  notification). The state is then read back in the background, whether or
-  not it was acknowledged. A newer
-  command cancels a read-back that hasn't started, so quick commands share one.
-  A read asked for while one is in progress shares it.
+  notification). The caller gets its answer then; the command's operation
+  goes on, holding the link, to confirm it:
+  - through a proxy, it waits up to `NOTIFY_WAIT` after the ack for the fan's
+    notification showing the command's fields (one that came before the ack
+    counts: the fan notifies 70-190 ms after a write);
+  - otherwise, or through BlueZ, it reads the 4-byte state back;
+  - a newer request already waiting skips this: it confirms instead.
+  A command that was sent but not acknowledged is read back (4-byte state)
+  in the background afterwards, in case the fan acted.
+* Reads: a full read (background, `async_refresh`, identify's) reads the
+  state string (series and extra details), then the 4-byte state (every
+  control); a read-back reads the 4-byte state only. Each must answer within
+  `READ_TIMEOUT`. A read asked for while one is in progress shares it.
 * `exchange_ok` follows the last exchange: True after a success, False after
   any failure (command, read, read-back, connection).
 * After `STUCK_AFTER` failed attempts in a row while the fan is still heard,
@@ -50,16 +68,18 @@ No subscription is left on the fan: it never frees a subscription still on
 when a link ends (it locks up after 6-11 of them, until power-cycled), and it
 sends notifications without one anyway. Through an ESPHome proxy, the Service
 Changed indications the proxy's stack switches on are switched off again right
-after each link comes up, and persistent links get notifications by asking the
-proxy to forward them (nothing written to the fan). Through BlueZ, which
+after each link comes up (within `SERVICE_CHANGED_OFF_TIMEOUT`, not retried: a
+failure is logged and the exchange goes on), and every link gets the fan's
+notifications by asking the proxy to forward them (nothing written to the
+fan; within `FORWARD_TIMEOUT` and what is left of the connect deadline: if
+that fails, commands are confirmed by reading back, and the next exchange
+asks again). Through BlueZ, which
 switches Service Changed on for every link and won't let applications write a
 CCCD, neither is possible: no notifications there.
 
-`persistent=True` keeps the link open (no idle disconnect); through a proxy,
-every change (the remote included) arrives at once. Default
-is connect-on-demand, which only reads: on an R1, after six connections that
-each subscribed, the fan stopped answering the subscription write until it was
-power-cycled, as if it never frees a subscription when a link closes.
+`persistent=True` keeps the link open (never closed when idle); through a
+proxy, every change (the remote included) arrives at once. Default is
+connect-on-demand: a link for each operation, closed when it's done.
 """
 
 from __future__ import annotations
@@ -70,7 +90,7 @@ import contextvars
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from logging import getLogger
-from typing import Any
+from typing import Any, NamedTuple
 from time import monotonic
 
 from bleak import BleakClient
@@ -84,17 +104,20 @@ from .state import FanDetails, FanState, decode_details, decode_notification, de
 
 _LOGGER = getLogger(__name__)
 
-CONNECT_TIMEOUT = 5.0  # user request: get a turn and the link within this
+CONNECT_TIMEOUT = 5.0  # user request: get a turn and the link, set up, within this
+BACKGROUND_CONNECT_TIMEOUT = 25.0  # background exchange: the link, set up, within this of its turn
 ACK_TIMEOUT = 5.0  # a command's write response, counted from its write
 READ_TIMEOUT = 5.0  # a state read (both characteristics), counted from its start
 CONNECT_ATTEMPTS = 1  # attempts per connection; the connect library's timeout ends one
-IDLE_DISCONNECT = 5.0  # seconds idle before dropping the link (non-persistent)
+NOTIFY_WAIT = 0.5  # after a command's ack: wait this long for the fan's notification
 CONNECT_SETTLE = 0.5  # pause after connecting before the first exchange
 STUCK_AFTER = 3  # failed attempts in a row, while heard, before a warning
-RECONNECT_GAP = 2.0  # seconds after a link to a fan goes down before connecting again
+RECONNECT_GAP = 0.2  # seconds after a link to a fan goes down before connecting again
 IDENTIFY_BLINKS = 3  # identify: LED blinks
 IDENTIFY_INTERVAL = 0.6  # identify: seconds per half-blink
 
+SERVICE_CHANGED_OFF_TIMEOUT = 2.0  # switching Service Changed off, all of it
+FORWARD_TIMEOUT = 2.0  # asking the proxy to forward notifications
 SERVICE_CHANGED_UUID = "00002a05-0000-1000-8000-00805f9b34fb"
 CCCD_UUID = "00002902-0000-1000-8000-00805f9b34fb"
 
@@ -115,9 +138,16 @@ def _reconnect_wait(address: str) -> float:
     return 0.0 if down is None else max(0.0, down + RECONNECT_GAP - monotonic())
 
 
-# A user request's deadline for getting the link (see _operation).
-_link_deadline: contextvars.ContextVar[float | None] = contextvars.ContextVar(
-    "atomberg_link_deadline", default=None
+class _LinkLimit(NamedTuple):
+    """An operation's limit for getting the link, set up (see _operation)."""
+
+    deadline: float  # loop time
+    budget: float  # seconds, for messages
+    cancel_late: bool  # cancel the attempt if this is its only waiter
+
+
+_link_limit: contextvars.ContextVar[_LinkLimit | None] = contextvars.ContextVar(
+    "atomberg_link_limit", default=None
 )
 
 try:
@@ -188,17 +218,26 @@ class AtombergFan:
         self._exchange_callbacks: list[ExchangeCallback] = []
         self._command_callbacks: list[CommandCallback] = []
         self._link_up = False
-        self._subscribed = False
+        self._subscribed = False  # notification forwarding set up (or not possible)
+        self._forwarding = False  # the proxy forwards this link's notifications
+
+        # the fan's notifications: how many so far, the last one, and a wake-up
+        self._notify_seq = 0
+        self._notified: FanState | None = None
+        self._notify_event = asyncio.Event()
 
         # one operation at a time (re-entrant for the owning task)
         self._command_lock = asyncio.Lock()
         self._command_owner: asyncio.Task[object] | None = None
         self._user_waiting = 0  # user requests waiting: background reads give way
+        self._ops_waiting = 0  # operations waiting for their turn: the link stays open
+        self._command_tasks: set[asyncio.Task[None]] = set()  # commands and their confirmation
 
         # connecting and disconnecting
         self._connect_lock = asyncio.Lock()
         self._link_task: asyncio.Task[BleakClient] | None = None
         self._link_waiters = 0
+        self._link_connecting = False  # the attempt is connecting (not yet setting up)
         self._link_failures = 0
         self._connect_failed_at: float | None = None  # loop time of the last failed connect
 
@@ -209,7 +248,7 @@ class AtombergFan:
 
         # link lifetime
         self._link_holds = 0
-        self._disconnect_task: asyncio.Task[None] | None = None
+        self._disconnect_task: asyncio.Task[None] | None = None  # closing an idle link
 
     # ---------------------------------------------------------------- state
     @property
@@ -290,6 +329,9 @@ class AtombergFan:
         _LOGGER.debug("%s << notify %s", self.address, bytes(data).hex())
         st = decode_notification(bytes(data))
         if st is not None:
+            self._notify_seq += 1
+            self._notified = st
+            self._notify_event.set()
             self._emit(st)
 
     def _on_disconnect(self, client: BleakClient) -> None:
@@ -298,6 +340,7 @@ class AtombergFan:
         if self._client is client:
             self._client = None
             self._subscribed = False
+            self._forwarding = False
         self._set_link(False)
 
     # ------------------------------------------------------------ operation
@@ -313,17 +356,30 @@ class AtombergFan:
         if self._command_owner is not None and self._command_owner is asyncio.current_task():
             yield  # a step of the operation already in progress
             return
+        loop = asyncio.get_running_loop()
         deadline: float | None = None
         if user:
-            deadline = asyncio.get_running_loop().time() + CONNECT_TIMEOUT
+            deadline = loop.time() + CONNECT_TIMEOUT
             self._user_waiting += 1  # background reads give way
         waiting = user
+        self._ops_waiting += 1
+        queued = True
         try:
             async with self._command_queue(deadline), self._holding_link():
+                self._ops_waiting -= 1
+                queued = False
                 if waiting:
                     self._user_waiting -= 1
                     waiting = False
-                token = _link_deadline.set(deadline)
+                if deadline is not None:
+                    limit = _LinkLimit(deadline, CONNECT_TIMEOUT, cancel_late=False)
+                else:
+                    limit = _LinkLimit(
+                        loop.time() + BACKGROUND_CONNECT_TIMEOUT,
+                        BACKGROUND_CONNECT_TIMEOUT,
+                        cancel_late=True,
+                    )
+                token = _link_limit.set(limit)
                 try:
                     async with self._connect_lock:
                         failed_at = self._connect_failed_at
@@ -343,10 +399,15 @@ class AtombergFan:
                     self._set_exchange_ok(False)
                     raise
                 finally:
-                    _link_deadline.reset(token)
+                    _link_limit.reset(token)
         finally:
             if waiting:
                 self._user_waiting -= 1
+            if queued:
+                # Gave up without a turn: nobody else may close the link.
+                self._ops_waiting -= 1
+                if not self.persistent:
+                    self._schedule_idle_disconnect()
 
     @contextlib.asynccontextmanager
     async def _command_queue(self, deadline: float | None) -> AsyncIterator[None]:
@@ -372,8 +433,8 @@ class AtombergFan:
 
     @contextlib.asynccontextmanager
     async def _holding_link(self) -> AsyncIterator[None]:
-        """Keep the link open until the operation ends; then start the idle
-        disconnect (unless persistent)."""
+        """Keep the link open until the operation ends; then close it at once
+        (unless persistent, or another operation is waiting for its turn)."""
         self._link_holds += 1
         self._cancel_idle_disconnect()
         try:
@@ -385,18 +446,21 @@ class AtombergFan:
 
     # ------------------------------------------------------------ link mgmt
     async def _open_connection(self, purpose: str) -> None:
-        """Make sure the link is up and subscribed. Caller holds _connect_lock.
+        """Make sure the link is up, set up and forwarding (through a proxy),
+        all within the operation's limit (``_link_limit``). Caller holds
+        _connect_lock.
 
         Once the link is up, any failure closes it before the error goes on,
         so a failed attempt never leaves the fan connected.
         """
         if self.connected:
-            _link_deadline.set(None)  # linked in time
             await self._ensure_subscribed()
+            _link_limit.set(None)  # later steps aren't held to it
             return
 
-        deadline = _link_deadline.get()
-        wait = None if deadline is None else max(0.0, deadline - asyncio.get_running_loop().time())
+        limit = _link_limit.get()
+        loop = asyncio.get_running_loop()
+        wait = None if limit is None else max(0.0, limit.deadline - loop.time())
         _LOGGER.debug("%s: connecting (%s)", self.address, purpose)
         task = self._link()
         # Wait without the lock: a user request can join a slow attempt that
@@ -406,37 +470,58 @@ class AtombergFan:
         try:
             client = await asyncio.wait_for(asyncio.shield(task), wait)
         except Exception as err:
+            failed = True  # requests queued before now fail at once
             if isinstance(err, (TimeoutError, asyncio.TimeoutError)) and not task.done():
-                reason = f"no connection within {CONNECT_TIMEOUT:g} s"  # still trying
+                budget = limit.budget if limit is not None else 0.0
+                reason = f"no connection within {budget:g} s"
+                if (
+                    limit is not None
+                    and limit.cancel_late
+                    and self._link_waiters == 1
+                    and not self._user_waiting
+                    and self._link_connecting
+                ):
+                    # Nobody else waits for it, nor for a turn to join it:
+                    # stop it, and the connect library's retries with it.
+                    # Once connected, the attempt finishes setting up and the
+                    # unused link is closed.
+                    reason += "; attempt cancelled"
+                    task.cancel()
+                    self._note_link_failure()
+                elif limit is not None and limit.cancel_late and self._user_waiting:
+                    # Left running for the user request queued: it joins it.
+                    reason += "; left to a waiting request"
+                    failed = False
+                # otherwise still trying: a later request can join it
             elif isinstance(err, (TimeoutError, asyncio.TimeoutError)):
                 reason = "the connection attempt timed out"
             else:
                 reason = str(err) or type(err).__name__
             _LOGGER.debug("%s: failed to connect (%s): %s", self.address, purpose, reason)
-            self._connect_failed_at = asyncio.get_running_loop().time()
+            if failed:
+                self._connect_failed_at = asyncio.get_running_loop().time()
             raise NotConnected(f"could not connect to {self.address}: {reason}") from err
         finally:
             self._link_waiters -= 1
             await self._connect_lock.acquire()
 
-        _link_deadline.set(None)  # linked in time: later steps aren't held to it
         if self._client is client and client.is_connected:
             await self._ensure_subscribed()  # another waiter took this link
+            _link_limit.set(None)
             return
         self._client = client
         self._subscribed = False
+        self._forwarding = False
         try:
             self._set_link(True)
-            await asyncio.sleep(CONNECT_SETTLE)
             if not client.is_connected:
                 raise NotConnected(f"{self.address} disconnected right after connecting")
-            _LOGGER.debug("%s: connected", self.address)
-            await self._switch_off_service_changed(client)
             await self._ensure_subscribed()
         except BaseException:
             # Cancellation included: never leave the fan connected.
             await self._cleanup_connection()
             raise
+        _link_limit.set(None)  # linked in time: later steps aren't held to it
 
     def _link(self) -> asyncio.Task[BleakClient]:
         """The connection attempt in flight, starting one if there is none.
@@ -451,15 +536,32 @@ class AtombergFan:
         return task
 
     async def _link_attempt(self) -> BleakClient:
-        """One connection attempt, after the reconnect gap (see module docstring)."""
+        """One connection attempt, after the reconnect gap, and the link set
+        up: CONNECT_SETTLE, then Service Changed switched off (see module
+        docstring). A failure or cancellation once connected closes the link."""
         wait = _reconnect_wait(self.address)
         if wait > 0:
             _LOGGER.debug("%s: waiting %.1f s after the last disconnect", self.address, wait)
             await asyncio.sleep(wait)
-        return await _raw_connect(self._device, self._on_disconnect)
+        self._link_connecting = True
+        try:
+            client = await _raw_connect(self._device, self._on_disconnect)
+        finally:
+            self._link_connecting = False
+        try:
+            await asyncio.sleep(CONNECT_SETTLE)
+            if not client.is_connected:
+                raise NotConnected(f"{self.address} disconnected right after connecting")
+            _LOGGER.debug("%s: connected", self.address)
+            await self._switch_off_service_changed(client)
+        except BaseException:
+            await self._close_unused(client)
+            raise
+        return client
 
     def _on_link_done(self, task: asyncio.Task[BleakClient]) -> None:
         if task.cancelled():
+            _note_link_down(self.address)  # the fan may have half set up a link
             return
         error = task.exception()
         if error is not None:
@@ -531,7 +633,9 @@ class AtombergFan:
 
     async def _switch_off_service_changed(self, client: BleakClient) -> None:
         """Through a proxy: switch off the Service Changed indications its
-        stack switched on, so no subscription is left if the link drops."""
+        stack switched on, so no subscription is left if the link drops.
+        Gets SERVICE_CHANGED_OFF_TIMEOUT in all, not retried; a failure is
+        logged and the exchange goes on."""
         proxy = self._proxy_backend(client)
         if proxy is None:
             _LOGGER.debug("%s: not through a proxy: Service Changed left as the stack set it", self.address)
@@ -542,28 +646,38 @@ class AtombergFan:
         if desc is None:
             _LOGGER.debug("%s: no Service Changed CCCD", self.address)
             return
-        try:
-            before = bytes(await asyncio.wait_for(client.read_gatt_descriptor(desc), READ_TIMEOUT))
+
+        async def _switch_off() -> None:
+            before = bytes(await client.read_gatt_descriptor(desc))
             if not any(before):
                 _LOGGER.debug("%s: Service Changed indications already off", self.address)
                 return
             # bleak refuses CCCD writes; write it through the proxy, as
             # bleak-esphome's own start_notify does.
-            await api.bluetooth_gatt_write_descriptor(address, desc.handle, b"\x00\x00", ACK_TIMEOUT)
-            after = bytes(await asyncio.wait_for(client.read_gatt_descriptor(desc), READ_TIMEOUT))
-            _LOGGER.debug(
-                "%s: Service Changed indications switched off (%s -> %s)",
-                self.address, before.hex(), after.hex(),
+            await api.bluetooth_gatt_write_descriptor(
+                address, desc.handle, b"\x00\x00", SERVICE_CHANGED_OFF_TIMEOUT
             )
+            _LOGGER.debug(
+                "%s: Service Changed indications switched off (were %s)", self.address, before.hex()
+            )
+
+        try:
+            await asyncio.wait_for(_switch_off(), SERVICE_CHANGED_OFF_TIMEOUT)
         except Exception as err:  # noqa: BLE001 - never fails the exchange it precedes
-            _LOGGER.warning("%s: could not switch off Service Changed indications: %r", self.address, err)
+            _LOGGER.error("%s: could not switch off Service Changed indications: %r", self.address, err)
 
     async def _ensure_subscribed(self) -> None:
-        """Persistent links only: ask the proxy to forward the state
-        notifications (nothing is written to the fan). Not through BlueZ,
-        whose notifications need a CCCD write."""
+        """Every link through a proxy: ask the proxy to forward the state
+        notifications (nothing is written to the fan), for commands to be
+        confirmed by the fan's own report and, when persistent, for every
+        change to show at once. Not through BlueZ, whose notifications need
+        a CCCD write.
+
+        Gets FORWARD_TIMEOUT, or what is left of the connect limit if less.
+        If it fails, or no time is left, the exchange goes on without (a
+        command is then read back) and the next exchange asks again."""
         client = self._client
-        if not self.persistent or self._subscribed or client is None:
+        if self._subscribed or client is None:
             return
         proxy = self._proxy_backend(client)
         if proxy is None:
@@ -575,18 +689,42 @@ class AtombergFan:
         if char is None:
             raise NotConnected(f"{self.address}: state characteristic not found")
         if char.handle not in cancels:
+            timeout = FORWARD_TIMEOUT
+            limit = _link_limit.get()
+            if limit is not None:
+                timeout = min(timeout, limit.deadline - asyncio.get_running_loop().time())
+            if timeout <= 0:
+                _LOGGER.debug("%s: no time left to ask the proxy to forward notifications", self.address)
+                return
             _LOGGER.debug("%s: asking the proxy to forward notifications", self.address)
-            cancels[char.handle] = await api.bluetooth_gatt_start_notify(
-                address, char.handle, lambda _handle, data: self._on_notify(None, bytearray(data))
-            )
+            try:
+                # The proxy library's own timeout: on failure it removes its
+                # handler, so asking again later is safe.
+                cancels[char.handle] = await api.bluetooth_gatt_start_notify(
+                    address,
+                    char.handle,
+                    lambda _handle, data: self._on_notify(None, bytearray(data)),
+                    timeout,
+                )
+            except Exception as err:  # noqa: BLE001 - the exchange goes on without
+                if self._client is not client or not client.is_connected:
+                    raise NotConnected(f"{self.address} disconnected during notification setup") from err
+                _LOGGER.warning(
+                    "%s: the proxy didn't start forwarding notifications (%r); "
+                    "commands are confirmed by reading back",
+                    self.address, err,
+                )
+                return
         if self._client is not client or not client.is_connected:
             raise NotConnected(f"{self.address} disconnected during notification setup")
         self._subscribed = True
+        self._forwarding = True
 
     async def _cleanup_connection(self) -> None:
         """Tear down the link after a failure."""
         client, self._client = self._client, None
         self._subscribed = False
+        self._forwarding = False
         self._cancel_idle_disconnect()
         self._set_link(False)
         if client is None:
@@ -614,6 +752,7 @@ class AtombergFan:
             if self._client is client:
                 self._client = None
                 self._subscribed = False
+                self._forwarding = False
             self._set_link(False)
 
     def _cancel_idle_disconnect(self) -> None:
@@ -628,13 +767,13 @@ class AtombergFan:
         self._disconnect_task = asyncio.get_running_loop().create_task(self._idle_disconnect())
 
     async def _idle_disconnect(self) -> None:
+        """Close the link as soon as no operation holds it or waits for it."""
         if not self.connected:
             return
         try:
-            await asyncio.sleep(IDLE_DISCONNECT)
             async with self._connect_lock:
-                if self._link_holds:
-                    return  # an operation started meanwhile
+                if self._link_holds or self._ops_waiting:
+                    return  # it closes the link when it ends
                 if self._disconnect_task is asyncio.current_task():
                     self._disconnect_task = None
                 await self._disconnect("idle")
@@ -658,6 +797,8 @@ class AtombergFan:
         task = self._link_task
         if task is not None and not task.done():
             task.cancel()
+        for command in list(self._command_tasks):
+            command.cancel()
         await self.async_disconnect()
 
     async def __aenter__(self) -> "AtombergFan":
@@ -703,21 +844,100 @@ class AtombergFan:
     async def _command(
         self, purpose: str, payload: bytes, applied: dict[str, object], *, user: bool
     ) -> None:
-        """Send one command; on its acknowledgement, set its fields in
-        ``state`` (``applied``) and call the command callbacks. The state is then read
-        back in the background, acknowledged or not, once the command was
-        sent (a failed connect sends nothing)."""
-        queued_at = asyncio.get_running_loop().time()
+        """Send one command and return on its acknowledgement, having set its
+        fields in ``state`` (``applied``) and called the command callbacks.
+
+        The command runs as its own task, which goes on (holding the link)
+        to confirm it once the caller has its answer: see ``_confirm``. If
+        the command was sent but not acknowledged, the state is read back
+        afterwards anyway, in case the fan acted (a failed connect sends
+        nothing)."""
+        loop = asyncio.get_running_loop()
+        queued_at = loop.time()
         self._cancel_read_back()  # out of date once this is sent
+        acked: asyncio.Future[None] = loop.create_future()
+        acked.add_done_callback(lambda f: f.cancelled() or f.exception())
+        task = loop.create_task(self._run_command(purpose, payload, applied, user, queued_at, acked))
+        self._command_tasks.add(task)
+        task.add_done_callback(self._command_tasks.discard)
+        try:
+            await asyncio.shield(acked)
+        except asyncio.CancelledError:
+            if not acked.done():
+                task.cancel()  # not sent or not acknowledged yet: abandon it
+            raise
+
+    async def _run_command(
+        self,
+        purpose: str,
+        payload: bytes,
+        applied: dict[str, object],
+        user: bool,
+        queued_at: float,
+        acked: asyncio.Future[None],
+    ) -> None:
         sent = False
         try:
             async with self._operation(purpose, user=user, queued_at=queued_at):
                 sent = True
+                since = self._notify_seq  # its notification may come before the ack
                 await self._write(payload)
                 self._apply_command(applied)
-        finally:
-            if sent:
-                self._schedule_read_back()
+                acked.set_result(None)
+                await self._confirm(applied, since)
+        except asyncio.CancelledError:
+            if not acked.done():
+                acked.cancel()
+            raise
+        except Exception as err:  # noqa: BLE001 - handed to the caller
+            if not acked.done():
+                acked.set_exception(err)
+                if sent:
+                    self._schedule_read_back()
+
+    async def _confirm(self, applied: dict[str, object], since: int) -> None:
+        """After the ack, still in the command's operation: wait up to
+        NOTIFY_WAIT for the fan's notification showing the command's fields
+        (through a proxy); otherwise read the 4-byte state back. A newer
+        request already waiting confirms instead. Never fails the command:
+        a failed read-back is logged, and closes the link."""
+        if self._user_waiting:
+            _LOGGER.debug("%s: a newer request is waiting; it confirms instead", self.address)
+            return
+        if self._forwarding:
+            if await self._await_notification(applied, since, NOTIFY_WAIT):
+                _LOGGER.debug("%s: confirmed by the fan's notification", self.address)
+                return
+            _LOGGER.debug("%s: no matching notification within %g s", self.address, NOTIFY_WAIT)
+        try:
+            await asyncio.wait_for(self._read_controls(), READ_TIMEOUT)
+        except Exception as err:  # noqa: BLE001 - shown as exchange_ok False
+            _LOGGER.warning("%s: reading the state back after a command failed: %r", self.address, err)
+            self._set_exchange_ok(False)
+            await self._cleanup_connection()  # the link may be stuck: never reuse it
+
+    async def _await_notification(
+        self, applied: dict[str, object], since: int, timeout: float
+    ) -> bool:
+        """True once a notification after ``since`` shows ``applied``."""
+        loop = asyncio.get_running_loop()
+        end = loop.time() + timeout
+        while True:
+            st = self._notified
+            if (
+                self._notify_seq > since
+                and st is not None
+                and all(getattr(st, key, None) == value for key, value in applied.items())
+            ):
+                return True
+            remaining = end - loop.time()
+            if remaining <= 0:
+                return False
+            self._notify_event.clear()
+            try:
+                await asyncio.wait_for(self._notify_event.wait(), remaining)
+            except (TimeoutError, asyncio.TimeoutError):
+                pass
 
     # Each command is built before its operation starts, so a bad value is
     # refused without touching the link.
@@ -857,9 +1077,18 @@ class AtombergFan:
             self._emit(st)
         return st
 
+    async def _read_controls(self) -> FanState | None:
+        """The 4-byte state only: every control, without the extra details."""
+        st = decode_notification(await self._read(CMD_CHAR))
+        self._set_exchange_ok(True)
+        if st is not None:
+            self._emit(st)
+        return st
+
     # ------------------------------------------------------------ read-back
     def _schedule_read_back(self) -> None:
-        """Read the state back in the background after a command."""
+        """After a command that was sent but not acknowledged: read the
+        4-byte state in the background, in case the fan acted."""
         self._cancel_read_back()
         self._read_back_started = False
         self._read_back = asyncio.get_running_loop().create_task(self._run_read_back())
@@ -876,7 +1105,9 @@ class AtombergFan:
             self._read_back_started = True
 
         try:
-            await self._refresh("read-back", user=False, on_start=_started)
+            async with self._operation("read-back", user=False):
+                _started()
+                await asyncio.wait_for(self._read_controls(), READ_TIMEOUT)
         except asyncio.CancelledError:
             raise
         except Exception as err:  # noqa: BLE001 - shown as exchange_ok False

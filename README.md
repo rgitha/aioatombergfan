@@ -44,17 +44,40 @@ asyncio.run(main())
 - Commands are plain JSON written to the command characteristic. Each command sets **one**
   setting; the fan ignores a command that carries two. `set_speed` powers the fan on if it
   was off.
-- Connect-on-demand by default: the link opens for an operation, reads the state and closes
-  after a short idle period. It doesn't subscribe to notifications.
+- Connect-on-demand by default: the link opens for an operation and closes as soon as it's
+  done, unless another operation is already waiting for it. Nothing is ever subscribed on
+  the fan.
 - The fan never frees a subscription that is still on when a link closes. After a few of
   them it stops answering until it's power-cycled. Bluetooth stacks switch on Service
   Changed indications on every connection, which counts as one. Through an ESPHome proxy
-  they are switched off right after connecting. BlueZ (a local adapter) doesn't allow
+  they are switched off right after connecting, within 2 seconds (not retried: a failure
+  is logged as an error and the command goes ahead). BlueZ (a local adapter) doesn't allow
   that, so a fan used through one can stop answering after a few connections.
-- A command someone is waiting for gets 5 seconds for a turn and the link, then 5 seconds
-  for its acknowledgement (the write response); a read gets 5 seconds to answer. A command
-  updates the state on its acknowledgement, and the state is read back in the background.
-- A new connection never starts within 2 seconds of a link to the same fan going down, however
+- Through an ESPHome proxy, every link asks the proxy to forward the fan's notifications.
+  That writes nothing to the fan (it notifies after every change anyway). The request gets
+  2 seconds, or less if the connect limit is nearer. If it fails, commands are confirmed by
+  reading back, and the next exchange asks again.
+- Setting a link up is part of connecting: a 0.5 second pause, the Service Changed
+  switch-off and the forwarding request all count against the connect limit. A link that
+  comes up after everyone stopped waiting is set up the same way, then closed.
+- A background exchange (`async_refresh` with nobody waiting) waits for its turn, then
+  gets 25 seconds for the link. If nothing else is waiting for that link by then, the
+  attempt is cancelled, which also stops the connect library's retries.
+- A command someone is waiting for gets 5 seconds for a turn and the link, set up, then 5
+  seconds for its acknowledgement (the write response). If the link isn't up in time, the
+  attempt goes on and a later command can use it. It updates the state on its
+  acknowledgement, and the caller gets its answer then. The command is then confirmed
+  before the link closes:
+  - through a proxy, by the fan's notification showing the change, within 0.5 seconds of
+    the acknowledgement (the fan notifies 70 to 190 ms after a command);
+  - otherwise, or through a local adapter, by reading the 4-byte state back;
+  - not at all if another command is already waiting: that one confirms instead.
+
+  A command that wasn't acknowledged is read back anyway, in case the fan acted.
+- Reads: a full read (`async_refresh`) reads the state string (extra details), then the
+  4-byte state (every control). A read-back after a command reads the 4-byte state only.
+  Each read gets 5 seconds to answer.
+- A new connection never starts within 0.2 seconds of a link to the same fan going down, however
   it went down and whatever starts the next one.
 - Pass `persistent=True` for an always-open link. Through an ESPHome proxy it asks the
   proxy to forward the fan's notifications, so every change, including those made with the

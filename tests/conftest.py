@@ -46,9 +46,17 @@ class FakeProxyApi:
     def __init__(self, client):
         self._client = client
         self.notify_starts: list[int] = []
+        self.notify_timeouts: list[float] = []
+        self.notify_delay = 0.0  # a slow proxy: the request takes this long
         self.descriptor_writes: list[tuple[int, bytes]] = []
 
-    async def bluetooth_gatt_start_notify(self, _address, handle, on_data):
+    async def bluetooth_gatt_start_notify(self, _address, handle, on_data, timeout=10.0):
+        self.notify_timeouts.append(timeout)
+        if self.notify_delay:
+            if self.notify_delay >= timeout:
+                await asyncio.sleep(timeout)
+                raise TimeoutError("no reply from the proxy")
+            await asyncio.sleep(self.notify_delay)
         self.notify_starts.append(handle)
         self._client.notify_handler = lambda _sender, data: on_data(handle, bytes(data))
         return lambda: None
@@ -115,6 +123,7 @@ class FakeClient:
     async def read_gatt_char(self, uuid):
         from aioatombergfan.const import CMD_CHAR
 
+        await asyncio.sleep(0.01)  # a read takes a moment, as over the air
         self.reads.append(uuid)
         if uuid == CMD_CHAR:
             return bytearray.fromhex(self.state_bytes)
@@ -143,7 +152,7 @@ def make_fan(monkeypatch):
 
         monkeypatch.setattr(devmod, "_raw_connect", _fake_raw_connect)
         monkeypatch.setattr(devmod, "CONNECT_SETTLE", 0.0)
-        monkeypatch.setattr(devmod, "IDLE_DISCONNECT", 0.05)
+        monkeypatch.setattr(devmod, "NOTIFY_WAIT", 0.05)
         monkeypatch.setattr(devmod, "RECONNECT_GAP", 0.0)  # tests that need it set their own
         monkeypatch.setattr(devmod, "_LINK_DOWN_AT", {})
         monkeypatch.setattr(devmod, "_UNUSABLE_PROXY_REPORTED", set())

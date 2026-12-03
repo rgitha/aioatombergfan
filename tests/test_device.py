@@ -7,6 +7,14 @@ from aioatombergfan.device import AtombergFan, CONNECT_TIMEOUT
 from aioatombergfan.exceptions import DeviceBusy
 
 
+async def settle(fan):
+    """Wait for commands' confirmations, read-backs and link closes to finish."""
+    for _ in range(5):
+        tasks = [*fan._command_tasks, fan._read_back, fan._disconnect_task]
+        await asyncio.gather(*[t for t in tasks if t is not None], return_exceptions=True)
+        await asyncio.sleep(0)
+
+
 async def test_command_connects_and_writes_without_subscribing(fake_fan):
     fan, client = fake_fan
     await fan.set_speed(3)
@@ -89,12 +97,38 @@ async def test_local_adapter_is_not_reported(make_fan, caplog):
     await fan.async_shutdown()
 
 
-async def test_idle_disconnect_after_operation(fake_fan):
+async def test_link_closes_once_the_command_is_confirmed(fake_fan):
     fan, client = fake_fan
     await fan.set_power(True)
-    assert fan.connected
-    await asyncio.sleep(0.12)  # > IDLE_DISCONNECT (0.05)
-    assert not fan.connected
+    await settle(fan)
+    assert not fan.connected and not client.is_connected
+
+
+async def test_link_closes_right_after_a_read(fake_fan):
+    fan, client = fake_fan
+    await fan.async_refresh()
+    await settle(fan)
+    assert not client.is_connected
+
+
+async def test_a_waiting_command_keeps_the_link_open(fake_fan):
+    fan, client = fake_fan
+    connects = 0
+    real_connect = client.connect
+
+    async def _counting():
+        nonlocal connects
+        connects += 1
+        await real_connect()
+
+    client.connect = _counting
+    async with fan._command_queue(None):  # hold the queue while presses arrive
+        presses = [asyncio.ensure_future(fan.set_led(True)), asyncio.ensure_future(fan.set_speed(2))]
+        await asyncio.sleep(0)
+    await asyncio.gather(*presses)
+    await settle(fan)
+    assert connects == 1  # the second press used the first one's link
+    assert not client.is_connected  # then it closed
 
 
 async def test_one_operation_at_a_time_user_deadline(fake_fan, monkeypatch):
@@ -185,15 +219,16 @@ async def test_one_attempt_per_connection(monkeypatch):
 
 
 async def test_failure_after_connecting_closes_the_link(make_fan):
-    from aioatombergfan.device import BleakError
+    from aioatombergfan.device import BleakError, NotConnected
 
     fan, client = make_fan(persistent=True, proxy=True)
 
-    async def _broken_notify(*_args):
+    async def _dropped(*_args):
+        client.is_connected = False  # the link went down during setup
         raise BleakError("notify failed")
 
-    client.proxy_api.bluetooth_gatt_start_notify = _broken_notify
-    with pytest.raises(BleakError):
+    client.proxy_api.bluetooth_gatt_start_notify = _dropped
+    with pytest.raises(NotConnected):
         await fan.set_power(True)
     assert not client.is_connected and not fan.connected
 
@@ -221,7 +256,7 @@ async def test_idle_disconnect_never_overlaps_a_new_operation(fake_fan, monkeypa
 
     client.connect = _connect
     await fan.set_power(True)
-    await asyncio.sleep(0.07)  # idle disconnect starts (0.05)
+    await asyncio.sleep(0.03)  # confirmed (read back), then the close starts
     assert events[-1] == "disconnect start"
     op = asyncio.ensure_future(fan.set_led(True))
     await asyncio.sleep(0.02)
@@ -270,7 +305,7 @@ async def test_background_read_gives_way_to_a_waiting_user(fake_fan):
 
     fan, client = fake_fan
     await fan.set_power(True)  # connect
-    await fan._read_back  # its read-back
+    await settle(fan)  # its read-back
     client.reads.clear()
     async with fan._command_queue(None):  # hold the queue
         background = asyncio.ensure_future(fan.async_refresh())
@@ -279,7 +314,7 @@ async def test_background_read_gives_way_to_a_waiting_user(fake_fan):
         await asyncio.sleep(0)
     await background
     await user
-    await fan._read_back
+    await settle(fan)
     # The background read gave way; the only read is the command's read-back.
     assert client.reads.count(CMD_CHAR) == 1
     assert client.writes[-1] == b'{"speed":2}'
@@ -540,24 +575,54 @@ async def test_unacknowledged_command_fails_closes_the_link_and_reads_back(fake_
         await fan.set_led(True)
     assert not fan.connected and fan.exchange_ok is False
     assert fan.state is None or fan.state.led is False  # not applied without an ack
-    await fan._read_back  # read back anyway: it may have acted
+    await settle(fan)  # read back anyway: it may have acted
     assert CMD_CHAR in client.reads and fan.exchange_ok is True
 
 
 async def test_acknowledged_command_shows_at_once_then_read_back_corrects(fake_fan):
-    from aioatombergfan.const import CMD_CHAR
+    from aioatombergfan.const import CMD_CHAR, STATE_CHAR
 
     fan, client = fake_fan
     await fan.async_refresh()  # LED off (fake state 14000300)
-    reads = client.reads.count(CMD_CHAR)
+    await settle(fan)
+    client.reads.clear()
     await fan.set_led(True)
     assert fan.state.led is True  # shown on the acknowledgement
-    assert client.reads.count(CMD_CHAR) == reads  # the press didn't wait for the read-back
-    await fan._read_back
+    assert client.reads == []  # the press didn't wait for the read-back
+    await settle(fan)
     assert fan.state.led is False  # the fake fan didn't really change: corrected
+    assert client.reads == [CMD_CHAR]  # the 4-byte state only
+    assert STATE_CHAR not in client.reads
 
 
-async def test_quick_commands_share_one_read_back(fake_fan):
+async def test_proxy_notification_confirms_the_command(make_fan):
+    fan, client = make_fan(proxy=True)
+    await fan.set_speed(3)  # the fake fan notifies 13000000 (on, speed 3) before the ack
+    await settle(fan)
+    assert client.reads == []  # confirmed by the notification: no read-back
+    assert fan.state.speed == 3
+
+
+async def test_proxy_without_a_matching_notification_reads_back(make_fan):
+    from aioatombergfan.const import CMD_CHAR
+
+    fan, client = make_fan(proxy=True)
+    await fan.set_led(True)  # the fake fan's notification shows the LED off
+    await settle(fan)
+    assert client.reads == [CMD_CHAR]  # read back after NOTIFY_WAIT
+    assert fan.state.led is False
+
+
+async def test_adapter_always_reads_back_the_4_byte_state(fake_fan):
+    from aioatombergfan.const import CMD_CHAR
+
+    fan, client = fake_fan
+    await fan.set_speed(3)
+    await settle(fan)
+    assert client.reads == [CMD_CHAR]
+
+
+async def test_a_waiting_command_confirms_instead(fake_fan):
     from aioatombergfan.const import CMD_CHAR
 
     fan, client = fake_fan
@@ -569,9 +634,8 @@ async def test_quick_commands_share_one_read_back(fake_fan):
         ]
         await asyncio.sleep(0)
     await asyncio.gather(*presses)
-    await fan._read_back
-    await asyncio.sleep(0.01)
-    assert client.reads.count(CMD_CHAR) == 1
+    await settle(fan)
+    assert client.reads.count(CMD_CHAR) == 1  # only the last press read back
 
 
 async def test_read_without_reply_fails_within_the_limit(fake_fan, monkeypatch):
@@ -695,5 +759,91 @@ async def test_acknowledged_command_is_not_a_report_from_the_fan(fake_fan):
     assert reports == []  # not a report: no state callback
     assert (fan.state.speed, fan.state.power, fan.state.led) == (3, True, False)
     assert fan.last_read == last_read
-    await fan._read_back
+    await settle(fan)
     assert len(reports) == 1  # the read-back is a report
+    assert fan.last_read == last_read  # a 4-byte read-back isn't a full read
+
+
+# ------------------------------------------------- connect limits and setup
+async def test_background_read_gives_up_and_cancels_the_attempt(make_fan, monkeypatch):
+    from aioatombergfan import device as devmod
+    from aioatombergfan.exceptions import NotConnected
+
+    fan, client = make_fan()
+    monkeypatch.setattr(devmod, "BACKGROUND_CONNECT_TIMEOUT", 0.1)
+    client.connect_delay = 5.0  # the fan never answers in time
+    with pytest.raises(NotConnected, match="attempt cancelled"):
+        await fan.async_refresh()
+    await asyncio.sleep(0)
+    assert fan._link_task.cancelled()  # the connect library's retries stop too
+    assert not client.is_connected
+
+
+async def test_background_limit_leaves_an_attempt_a_user_joined(make_fan, monkeypatch):
+    from aioatombergfan import device as devmod
+    from aioatombergfan.exceptions import NotConnected
+
+    fan, client = make_fan()
+    monkeypatch.setattr(devmod, "BACKGROUND_CONNECT_TIMEOUT", 0.1)
+    client.connect_delay = 0.3
+    read = asyncio.ensure_future(fan.async_refresh())
+    await asyncio.sleep(0.05)
+    press = asyncio.ensure_future(fan.set_speed(3))  # joins the attempt in progress
+    with pytest.raises(NotConnected):
+        await read
+    assert not fan._link_task.cancelled()
+    await press  # the press got the link the read started
+    assert client.writes == [b'{"speed":3}']
+
+
+async def test_a_user_limit_never_cancels_the_attempt(make_fan, monkeypatch):
+    from aioatombergfan import device as devmod
+    from aioatombergfan.exceptions import NotConnected
+
+    fan, client = make_fan(proxy=True)
+    monkeypatch.setattr(devmod, "CONNECT_TIMEOUT", 0.1)
+    client.connect_delay = 0.2
+    with pytest.raises(NotConnected):
+        await fan.set_speed(3)
+    assert not fan._link_task.cancelled()
+    await asyncio.sleep(0.3)  # the late link comes up, is set up, then closed
+    assert client.proxy_api.descriptor_writes == [(0x05, b"\x00\x00")]
+    assert not client.is_connected and client.writes == []
+
+
+async def test_forwarding_counts_against_the_connect_limit(make_fan, monkeypatch):
+    from aioatombergfan import device as devmod
+    from aioatombergfan.const import CMD_CHAR
+
+    fan, client = make_fan(proxy=True)
+    monkeypatch.setattr(devmod, "CONNECT_TIMEOUT", 0.3)
+    client.proxy_api.notify_delay = 5.0  # the proxy never answers
+    await fan.set_speed(3)  # still sent, on time
+    assert client.proxy_api.notify_timeouts[0] <= 0.3  # what was left, not FORWARD_TIMEOUT
+    await settle(fan)
+    assert client.reads == [CMD_CHAR]  # confirmed by reading back instead
+
+
+async def test_forwarding_gets_its_own_limit(make_fan):
+    from aioatombergfan import device as devmod
+
+    fan, client = make_fan(proxy=True, persistent=True)
+    await fan.async_refresh()  # background: plenty of time left
+    assert client.proxy_api.notify_timeouts == [devmod.FORWARD_TIMEOUT]
+    await fan.async_shutdown()
+
+
+async def test_failed_forwarding_is_asked_again_next_time(make_fan, monkeypatch, caplog):
+    from aioatombergfan import device as devmod
+
+    fan, client = make_fan(proxy=True, persistent=True)
+    monkeypatch.setattr(devmod, "FORWARD_TIMEOUT", 0.05)
+    client.proxy_api.notify_delay = 5.0  # the proxy never answers
+    await fan.set_speed(3)  # still sent
+    await settle(fan)
+    assert "didn't start forwarding notifications" in caplog.text
+    assert fan.connected and not fan._forwarding
+    client.proxy_api.notify_delay = 0.0
+    await fan.set_led(True)  # the same link: asks again
+    assert fan._forwarding
+    await fan.async_shutdown()
