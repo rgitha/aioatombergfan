@@ -847,3 +847,102 @@ async def test_failed_forwarding_is_asked_again_next_time(make_fan, monkeypatch,
     await fan.set_led(True)  # the same link: asks again
     assert fan._forwarding
     await fan.async_shutdown()
+
+
+async def test_light_with_brightness_and_colour_sends_led_first(fake_fan):
+    fan, client = fake_fan
+    await fan.async_refresh()  # LED off
+    client.writes.clear()
+    await fan.set_light(brightness=40, light_mode="warm")
+    assert client.writes == [b'{"led":true}', b'{"brightness":40}', b'{"light_mode":"warm"}']
+    assert fan.state.led and fan.state.brightness == 40 and fan.state.light_mode == "warm"
+    await settle(fan)
+
+
+async def test_light_already_on_sends_only_the_setting(fake_fan):
+    fan, client = fake_fan
+    await fan.async_refresh()
+    fan.state.led = True
+    client.writes.clear()
+    await fan.set_light(brightness=70)
+    assert client.writes == [b'{"brightness":70}']
+    client.writes.clear()
+    await fan.set_light()
+    assert client.writes == [b'{"led":true}']
+    await settle(fan)
+
+
+async def test_extras_are_kept_as_sent(fake_fan):
+    fan, client = fake_fan
+    await fan.async_refresh()
+    seen = []
+    fan.add_command_callback(seen.append)
+    await fan.set_reverse(True)
+    await fan.set_breeze_mode(2)
+    await fan.start_sweep()
+    assert client.writes[-3:] == [b'{"rev_mode":true}', b'{"breeze_mode":2}', b'{"sweep":true}']
+    assert fan.extras == {"reverse": True, "breeze_mode": 2}
+    assert seen[:2] == [{"reverse": True}, {"breeze_mode": 2}]
+    await settle(fan)
+
+
+async def relaxed(fan):
+    """Wait for the command's confirmation, then the interval request."""
+    await settle(fan)
+    if fan._relax_task is not None:
+        await fan._relax_task
+
+
+def _record_params(client, fail=False):
+    calls = []
+
+    async def set_connection_params(*params):
+        calls.append(params)
+        if fail:
+            raise RuntimeError("not supported")
+
+    client.set_connection_params = set_connection_params
+    return calls
+
+
+async def test_persistent_link_asks_once_for_a_slower_interval(make_fan):
+    fan, client = make_fan(persistent=True, proxy=True)
+    calls = _record_params(client)
+    await fan.set_speed(3)
+    await relaxed(fan)
+    assert calls == [(55, 55, 0, 800)]  # 68.75 ms, latency 0, 8 s
+    await fan.set_led(True)
+    await relaxed(fan)
+    assert len(calls) == 1  # once per link
+    await fan.async_shutdown()
+
+
+async def test_a_new_persistent_link_asks_again(make_fan):
+    fan, client = make_fan(persistent=True)
+    calls = _record_params(client)
+    await fan.set_speed(3)
+    await relaxed(fan)
+    await fan.async_disconnect()
+    await fan.set_speed(4)
+    await relaxed(fan)
+    assert len(calls) == 2
+    await fan.async_shutdown()
+
+
+async def test_on_demand_links_keep_their_interval(fake_fan):
+    fan, client = fake_fan
+    calls = _record_params(client)
+    await fan.set_speed(3)
+    await settle(fan)
+    assert calls == [] and fan._relax_task is None
+
+
+async def test_failed_interval_request_leaves_the_link_up(make_fan, caplog):
+    fan, client = make_fan(persistent=True)
+    _record_params(client, fail=True)
+    with caplog.at_level("DEBUG", logger="aioatombergfan.device"):
+        await fan.set_speed(3)
+        await relaxed(fan)
+    assert fan.connected
+    assert "setting connection parameters failed" in caplog.text
+    await fan.async_shutdown()

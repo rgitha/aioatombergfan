@@ -1,6 +1,7 @@
-"""Atomberg BLE protocol constants (verified on an R1 / Renesa fan).
+"""Atomberg BLE protocol constants.
 
-See PROTOCOL.md for the reverse-engineering notes behind these values.
+Verified on an R1 (Renesa); the rest follows the vendor's developer
+documentation. See PROTOCOL.md for the reverse-engineering notes.
 """
 
 from __future__ import annotations
@@ -14,18 +15,40 @@ WIFI_CHAR = "f1bd396f-8a7a-43a9-a112-777eb60db2aa"  # write {"ssid","pswd"} (pro
 WIFI_STATUS_CHAR = "9d1619e6-7130-4aec-a63e-f1ab2bb55fbd"  # read Wi-Fi status byte
 
 # --- advertisement ---
-NAME_PREFIX = "Atomberg_"  # local name: Atomberg_<SERIES>_<device_id>
+NAME_PREFIX = "atomberg_"  # local name, any case: Atomberg_<SERIES>_<device_id>[_<n>]
+# First letters of fan series (purifiers and locks use others).
+FAN_SERIES_LETTERS = "RKIMSO"
 
 # --- speed ---
 MIN_SPEED = 1
 MAX_SPEED = 6  # 6 == boost on the R1
 
-# --- byte-0 state bit flags (also field 0 of the state string) ---
+# --- state bits: the 4-byte state as one little-endian number, the same as
+# field 0 of the state string ---
 MASK_SPEED = 0x07
+BIT_COOL = 0x08  # light colour: cool; with BIT_WARM, daylight
 BIT_POWER = 0x10
 BIT_LED = 0x20
 BIT_BOOST = 0x40  # always set together with speed 6
 BIT_SLEEP = 0x80
+MASK_BRIGHTNESS = 0x7F00  # light brightness, percent
+SHIFT_BRIGHTNESS = 8
+BIT_WARM = 0x8000  # light colour: warm
+MASK_TIMER = 0x0F0000  # timer hours
+SHIFT_TIMER = 16
+
+# --- light ---
+MIN_BRIGHTNESS = 10
+MAX_BRIGHTNESS = 100
+LIGHT_COOL = "cool"
+LIGHT_WARM = "warm"
+LIGHT_DAYLIGHT = "daylight"
+LIGHT_MODES = (LIGHT_WARM, LIGHT_DAYLIGHT, LIGHT_COOL)
+
+# --- extras (some series) ---
+MAX_BREEZE_MODE = 3
+MAX_SPEED_TRIM = 100
+MAX_CUSTOM_TIMER = 65535  # minutes
 
 # --- timer: command value -> hours (state byte 2 reads the hours) ---
 TIMER_VALUE_TO_HOURS = {0: 0, 1: 1, 2: 2, 3: 3, 4: 6}
