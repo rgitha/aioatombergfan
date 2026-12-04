@@ -3,7 +3,26 @@
 Local **Bluetooth LE** control for Atomberg smart fans. No cloud, no account.
 
 Verified on an **Atomberg R1 (Renesa)**. The protocol was reverse-engineered from a
-real device; it should fit other fans in the same family but only the R1 is confirmed.
+real device; other series follow the vendor's developer documentation and aren't
+confirmed. `model(series)` gives each series' name and what it accepts:
+
+| Series | Model | Brightness | Colour | Extras |
+|---|---|---|---|---|
+| R1 | Renesa / Renesa+ / Studio+ | | | |
+| I2 | Aris | | | |
+| K1 | Erica | | | |
+| R2, R3, R4, R6 | Renesa / Renesa+ / Studio+ | | | motion |
+| R5 | Renesa Fusion | | | motion |
+| I3, I4 | Aris Gladius | | | motion |
+| M1, M2 | Aris Contour | ✓ | | |
+| M3 | Aris Contour | ✓ | | motion |
+| S1, S2 | Renesa Elite / Studio Nexus | ✓ | | |
+| S3 | Renesa Elite / Studio Nexus | ✓ | | motion |
+| I1, I5 | Aris Starlight | ✓ | ✓ | |
+| O1 | Emperion Magna | ✓ | ✓ | motion, buzzer |
+
+Every fan has the LED. Motion extras are reverse, breeze mode, speed trim, motor lock,
+custom timer, sweep and mop. An unknown series gets the basic controls.
 
 ## Install
 ```bash
@@ -43,7 +62,10 @@ asyncio.run(main())
 ## How it works
 - Commands are plain JSON written to the command characteristic. Each command sets **one**
   setting; the fan ignores a command that carries two. `set_speed` powers the fan on if it
-  was off.
+  was off. `set_light` turns the light on with a brightness and/or colour as several
+  writes in one operation (`led` first if it's off).
+- Brightness and colour are read from the 4-byte state. The extras aren't in the state the
+  fan reports, so `extras` keeps what was last acknowledged.
 - Connect-on-demand by default: the link opens for an operation and closes as soon as it's
   done, unless another operation is already waiting for it. Nothing is ever subscribed on
   the fan.

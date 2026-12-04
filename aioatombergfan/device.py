@@ -1,4 +1,5 @@
-"""Async BLE client for an Atomberg fan (verified on R1 / Renesa).
+"""Async BLE client for an Atomberg fan (verified on R1 / Renesa; other series
+follow the vendor's developer documentation).
 
 Connection model:
 
@@ -35,6 +36,10 @@ Connection model:
 * Then each exchange has its own limit: a command must be acknowledged (its
   write response) within `ACK_TIMEOUT` of its write, or it fails as not
   confirmed; a state read must answer within `READ_TIMEOUT`.
+* A command can be several writes (one setting each) in one operation, such
+  as the light's on, brightness and colour; it counts as acknowledged when
+  the last one is. Extras (some series) have no state the fan reports:
+  `extras` keeps what was last acknowledged.
 * A command updates its own fields of `state` as soon as it is acknowledged,
   and calls the command callbacks with just those fields (not the state
   callbacks, which mean the fan reported its state: a read or a
@@ -78,7 +83,9 @@ switches Service Changed on for every link and won't let applications write a
 CCCD, neither is possible: no notifications there.
 
 `persistent=True` keeps the link open (never closed when idle); through a
-proxy, every change (the remote included) arrives at once. Default is
+proxy, every change (the remote included) arrives at once. Once set up and
+idle, such a link asks for a slower connection interval (PERSISTENT_*), where
+the client supports it (Home Assistant's), to free radio time. Default is
 connect-on-demand: a link for each operation, closed when it's done.
 """
 
@@ -98,7 +105,14 @@ from bleak.backends.device import BLEDevice
 from bleak.exc import BleakError
 
 from . import commands
-from .const import CMD_CHAR, NAME_PREFIX, STATE_CHAR, WIFI_STATUS, WIFI_STATUS_CHAR
+from .const import (
+    CMD_CHAR,
+    FAN_SERIES_LETTERS,
+    NAME_PREFIX,
+    STATE_CHAR,
+    WIFI_STATUS,
+    WIFI_STATUS_CHAR,
+)
 from .exceptions import CommandNotConfirmed, DeviceBusy, NotConnected
 from .state import FanDetails, FanState, decode_details, decode_notification, decode_state_string
 
@@ -115,6 +129,19 @@ STUCK_AFTER = 3  # failed attempts in a row, while heard, before a warning
 RECONNECT_GAP = 0.2  # seconds after a link to a fan goes down before connecting again
 IDENTIFY_BLINKS = 3  # identify: LED blinks
 IDENTIFY_INTERVAL = 0.6  # identify: seconds per half-blink
+
+# A persistent link, once set up, asks for a slower connection interval: the
+# fan needs no more, and the radio time is freed for the proxy's other links
+# and its new connections. Units: interval 1.25 ms, timeout 10 ms.
+# A fixed 55, not a range: the ESP32 Bluetooth controller refuses a new link
+# whose interval divides an open link's evenly (one into the other), and given
+# a range it tends to pick such a value. ESPHome opens links at 6-9, none of
+# which divides 55, so a proxy can link all its slots with fans held here.
+PERSISTENT_MIN_INTERVAL = 55  # 68.75 ms
+PERSISTENT_MAX_INTERVAL = 55
+PERSISTENT_LATENCY = 0  # the fan listens at every event: commands aren't delayed
+PERSISTENT_TIMEOUT = 800  # 8 s, as ESPHome's own
+SET_PARAMS_TIMEOUT = 5.0  # asking for the connection parameters
 
 SERVICE_CHANGED_OFF_TIMEOUT = 2.0  # switching Service Changed off, all of it
 FORWARD_TIMEOUT = 2.0  # asking the proxy to forward notifications
@@ -174,13 +201,18 @@ except ImportError:  # pragma: no cover - standalone fallback
 
 
 def parse_advert_name(name: str | None) -> tuple[str, str] | None:
-    """`Atomberg_R1_34cdb0c8cd24` -> (device_id, series)."""
-    if not name or not name.startswith(NAME_PREFIX):
+    """`Atomberg_R1_34cdb0c8cd24` or `atomberg_S2_34cdb0c8cd24_3` ->
+    (device_id, series). None for anything but a fan (purifiers and locks
+    have other series letters)."""
+    if not name or not name.lower().startswith(NAME_PREFIX):
         return None
     parts = name.split("_")
-    if len(parts) < 3:
+    if len(parts) < 3 or not parts[2]:
         return None
-    return parts[2], parts[1]  # device_id, series
+    series = parts[1].upper()
+    if len(series) != 2 or series[0] not in FAN_SERIES_LETTERS or not series[1].isdigit():
+        return None
+    return parts[2], series  # device_id, series
 
 
 StateCallback = Callable[[FanState], None]
@@ -204,11 +236,14 @@ class AtombergFan:
         heard_recently: HeardRecently | None = None,
     ) -> None:
         self._device = device
-        self.series = series
+        self.series = series.upper() if series else None
         self.persistent = persistent
         self._heard_recently = heard_recently
         self.state: FanState | None = None
         self.details: FanDetails | None = None  # extra state-string fields
+        # extras last acknowledged (the fan doesn't report them): reverse,
+        # buzzer, breeze_mode, speed_trim, motor_lock, custom_timer
+        self.extras: dict[str, object] = {}
         self.last_read: float | None = None  # monotonic time of the last successful read
         self.exchange_ok: bool | None = None  # did the last exchange succeed
 
@@ -249,6 +284,8 @@ class AtombergFan:
         # link lifetime
         self._link_holds = 0
         self._disconnect_task: asyncio.Task[None] | None = None  # closing an idle link
+        self._relaxed: BleakClient | None = None  # the link asked for the slower interval
+        self._relax_task: asyncio.Task[None] | None = None
 
     # ---------------------------------------------------------------- state
     @property
@@ -314,14 +351,28 @@ class AtombergFan:
             except Exception:  # noqa: BLE001
                 _LOGGER.exception("state callback failed")
 
-    def _apply_command(self, fields: dict[str, object]) -> None:
-        """An acknowledged command: set its fields in the known state."""
+    @property
+    def reports_changes(self) -> bool:
+        """The link is open and the fan's reports arrive: every change,
+        the remote's included, shows at once."""
+        return self.connected and self._forwarding
+
+    def apply_fields(self, fields: dict[str, object]) -> None:
+        """Changes made another way (infrared): set them in the known state
+        and call the command callbacks, as for an acknowledged command."""
+        if fields:
+            self._apply_command(fields, {})
+
+    def _apply_command(self, fields: dict[str, object], extras: dict[str, object]) -> None:
+        """An acknowledged command: set its fields in the known state, and
+        its extras in ``extras``."""
+        self.extras.update(extras)
         if self.state is None:
             return
         self.state = replace(self.state, **fields)  # type: ignore[arg-type]
         for cb in list(self._command_callbacks):
             try:
-                cb(fields)
+                cb({**fields, **extras})
             except Exception:  # noqa: BLE001
                 _LOGGER.exception("command callback failed")
 
@@ -339,6 +390,7 @@ class AtombergFan:
         _note_link_down(self.address)
         if self._client is client:
             self._client = None
+            self._relaxed = None
             self._subscribed = False
             self._forwarding = False
         self._set_link(False)
@@ -441,8 +493,45 @@ class AtombergFan:
             yield
         finally:
             self._link_holds -= 1
-            if self._link_holds == 0 and not self.persistent:
-                self._schedule_idle_disconnect()
+            if self._link_holds == 0:
+                if self.persistent:
+                    self._schedule_relax()
+                else:
+                    self._schedule_idle_disconnect()
+
+    def _schedule_relax(self) -> None:
+        """A persistent link that's set up and idle: ask once for the slower
+        interval (PERSISTENT_*), in the background."""
+        client = self._client
+        if client is None or not client.is_connected or client is self._relaxed:
+            return
+        if self._relax_task is not None and not self._relax_task.done():
+            return
+        self._relaxed = client
+        self._relax_task = asyncio.get_running_loop().create_task(self._relax(client))
+
+    async def _relax(self, client: BleakClient) -> None:
+        set_params = getattr(client, "set_connection_params", None)
+        if set_params is None:
+            _LOGGER.debug("%s: can't set connection parameters through this client", self.address)
+            return
+        try:
+            async with asyncio.timeout(SET_PARAMS_TIMEOUT):
+                await set_params(
+                    PERSISTENT_MIN_INTERVAL,
+                    PERSISTENT_MAX_INTERVAL,
+                    PERSISTENT_LATENCY,
+                    PERSISTENT_TIMEOUT,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:  # noqa: BLE001 - the link carries on as it is
+            _LOGGER.debug("%s: setting connection parameters failed: %s", self.address, err)
+            return
+        _LOGGER.debug(
+            "%s: asked for a %g-%g ms connection interval",
+            self.address, PERSISTENT_MIN_INTERVAL * 1.25, PERSISTENT_MAX_INTERVAL * 1.25,
+        )
 
     # ------------------------------------------------------------ link mgmt
     async def _open_connection(self, purpose: str) -> None:
@@ -751,6 +840,7 @@ class AtombergFan:
             _note_link_down(self.address)
             if self._client is client:
                 self._client = None
+                self._relaxed = None
                 self._subscribed = False
                 self._forwarding = False
             self._set_link(False)
@@ -799,6 +889,8 @@ class AtombergFan:
             task.cancel()
         for command in list(self._command_tasks):
             command.cancel()
+        if self._relax_task is not None:
+            self._relax_task.cancel()
         await self.async_disconnect()
 
     async def __aenter__(self) -> "AtombergFan":
@@ -842,10 +934,17 @@ class AtombergFan:
         return data
 
     async def _command(
-        self, purpose: str, payload: bytes, applied: dict[str, object], *, user: bool
+        self,
+        purpose: str,
+        payload: bytes | list[bytes],
+        applied: dict[str, object],
+        *,
+        user: bool,
+        extras: dict[str, object] | None = None,
     ) -> None:
-        """Send one command and return on its acknowledgement, having set its
-        fields in ``state`` (``applied``) and called the command callbacks.
+        """Send a command (one write, or several in one operation) and return
+        on its acknowledgement, having set its fields in ``state``
+        (``applied``) and ``extras``, and called the command callbacks.
 
         The command runs as its own task, which goes on (holding the link)
         to confirm it once the caller has its answer: see ``_confirm``. If
@@ -857,7 +956,10 @@ class AtombergFan:
         self._cancel_read_back()  # out of date once this is sent
         acked: asyncio.Future[None] = loop.create_future()
         acked.add_done_callback(lambda f: f.cancelled() or f.exception())
-        task = loop.create_task(self._run_command(purpose, payload, applied, user, queued_at, acked))
+        payloads = payload if isinstance(payload, list) else [payload]
+        task = loop.create_task(
+            self._run_command(purpose, payloads, applied, extras or {}, user, queued_at, acked)
+        )
         self._command_tasks.add(task)
         task.add_done_callback(self._command_tasks.discard)
         try:
@@ -870,8 +972,9 @@ class AtombergFan:
     async def _run_command(
         self,
         purpose: str,
-        payload: bytes,
+        payloads: list[bytes],
         applied: dict[str, object],
+        extras: dict[str, object],
         user: bool,
         queued_at: float,
         acked: asyncio.Future[None],
@@ -881,8 +984,9 @@ class AtombergFan:
             async with self._operation(purpose, user=user, queued_at=queued_at):
                 sent = True
                 since = self._notify_seq  # its notification may come before the ack
-                await self._write(payload)
-                self._apply_command(applied)
+                for payload in payloads:
+                    await self._write(payload)
+                self._apply_command(applied, extras)
                 acked.set_result(None)
                 await self._confirm(applied, since)
         except asyncio.CancelledError:
@@ -959,6 +1063,56 @@ class AtombergFan:
     async def set_timer_hours(self, hours: int, *, user: bool = True) -> None:
         payload = commands.set_timer_hours(hours)
         await self._command("timer", payload, {"timer_hours": hours}, user=user)
+
+    async def set_light(
+        self,
+        *,
+        brightness: int | None = None,
+        light_mode: str | None = None,
+        user: bool = True,
+    ) -> None:
+        """Turn the light on, with a brightness and/or colour if given: one
+        setting per write (``led`` first if it is off), in one operation."""
+        payloads: list[bytes] = []
+        applied: dict[str, object] = {"led": True}
+        if self.state is None or not self.state.led or (brightness is None and light_mode is None):
+            payloads.append(commands.set_led(True))
+        if brightness is not None:
+            payloads.append(commands.set_brightness(brightness))
+            applied["brightness"] = brightness
+        if light_mode is not None:
+            payloads.append(commands.set_light_mode(light_mode))
+            applied["light_mode"] = light_mode
+        await self._command("light", payloads, applied, user=user)
+
+    # Extras: from the vendor's developer documentation, not verified on a
+    # fan. The fan doesn't report them; ``extras`` keeps what was sent.
+    async def _extra(self, key: str, payload: bytes, value: object, user: bool) -> None:
+        await self._command(key, payload, {}, user=user, extras={key: value})
+
+    async def set_reverse(self, on: bool, *, user: bool = True) -> None:
+        await self._extra("reverse", commands.set_reverse(on), on, user)
+
+    async def set_buzzer(self, on: bool, *, user: bool = True) -> None:
+        await self._extra("buzzer", commands.set_buzzer(on), on, user)
+
+    async def set_breeze_mode(self, mode: int, *, user: bool = True) -> None:
+        await self._extra("breeze_mode", commands.set_breeze_mode(mode), mode, user)
+
+    async def set_speed_trim(self, percent: int, *, user: bool = True) -> None:
+        await self._extra("speed_trim", commands.set_speed_trim(percent), percent, user)
+
+    async def set_motor_lock(self, on: bool, *, user: bool = True) -> None:
+        await self._extra("motor_lock", commands.set_motor_lock(on), on, user)
+
+    async def set_custom_timer(self, minutes: int, *, user: bool = True) -> None:
+        await self._extra("custom_timer", commands.set_custom_timer(minutes), minutes, user)
+
+    async def start_sweep(self, *, user: bool = True) -> None:
+        await self._command("sweep", commands.start_sweep(), {}, user=user)
+
+    async def start_mop(self, *, user: bool = True) -> None:
+        await self._command("mop", commands.start_mop(), {}, user=user)
 
     async def identify(
         self, blinks: int = IDENTIFY_BLINKS, *, user: bool = True
