@@ -133,12 +133,12 @@ IDENTIFY_INTERVAL = 0.6  # identify: seconds per half-blink
 # A persistent link, once set up, asks for a slower connection interval: the
 # fan needs no more, and the radio time is freed for the proxy's other links
 # and its new connections. Units: interval 1.25 ms, timeout 10 ms.
-# A fixed 55, not a range: the ESP32 Bluetooth controller refuses a new link
+# A fixed 53, not a range: the ESP32 Bluetooth controller refuses a new link
 # whose interval divides an open link's evenly (one into the other), and given
-# a range it tends to pick such a value. ESPHome opens links at 6-9, none of
-# which divides 55, so a proxy can link all its slots with fans held here.
-PERSISTENT_MIN_INTERVAL = 55  # 68.75 ms
-PERSISTENT_MAX_INTERVAL = 55
+# a range it tends to pick such a value. 53 is prime, so no opening interval
+# from 6 to 12 divides it, and a proxy can link all its slots with fans held here.
+PERSISTENT_MIN_INTERVAL = 53  # 66.25 ms
+PERSISTENT_MAX_INTERVAL = 53
 PERSISTENT_LATENCY = 0  # the fan listens at every event: commands aren't delayed
 PERSISTENT_TIMEOUT = 800  # 8 s, as ESPHome's own
 SET_PARAMS_TIMEOUT = 5.0  # asking for the connection parameters

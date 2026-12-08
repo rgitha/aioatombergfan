@@ -910,7 +910,7 @@ async def test_persistent_link_asks_once_for_a_slower_interval(make_fan):
     calls = _record_params(client)
     await fan.set_speed(3)
     await relaxed(fan)
-    assert calls == [(55, 55, 0, 800)]  # 68.75 ms, latency 0, 8 s
+    assert calls == [(53, 53, 0, 800)]  # 66.25 ms, latency 0, 8 s
     await fan.set_led(True)
     await relaxed(fan)
     assert len(calls) == 1  # once per link
