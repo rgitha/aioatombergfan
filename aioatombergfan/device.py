@@ -122,6 +122,7 @@ CONNECT_TIMEOUT = 5.0  # user request: get a turn and the link, set up, within t
 BACKGROUND_CONNECT_TIMEOUT = 25.0  # background exchange: the link, set up, within this of its turn
 ACK_TIMEOUT = 5.0  # a command's write response, counted from its write
 READ_TIMEOUT = 5.0  # a state read (both characteristics), counted from its start
+SUBSCRIPTIONS_READ_TIMEOUT = 1.5  # reading every CCCD after a full state read
 CONNECT_ATTEMPTS = 1  # attempts per connection; the connect library's timeout ends one
 NOTIFY_WAIT = 0.5  # after a command's ack: wait this long for the fan's notification
 CONNECT_SETTLE = 0.5  # pause after connecting before the first exchange
@@ -224,6 +225,18 @@ CommandCallback = Callable[[dict[str, object]], None]
 HeardRecently = Callable[[], str | None]
 
 
+_SUBSCRIPTION_NAMES = {SERVICE_CHANGED_UUID: "Service Changed", CMD_CHAR: "State"}
+
+
+def _subscription_label(uuid: str, handle: int, value: bytes) -> str | None:
+    """How one CCCD shows in `subscriptions`; None when it's off."""
+    bits = int.from_bytes(value[:2].ljust(2, b"\0"), "little") & 0x0003
+    if not bits:
+        return None
+    name = _SUBSCRIPTION_NAMES.get(uuid.lower(), f"0x{handle:04X}")
+    return {1: name, 2: f"{name} (ind)", 3: f"{name} (notify, ind)"}[bits]
+
+
 class AtombergFan:
     """A BLE control session to one fan."""
 
@@ -246,6 +259,11 @@ class AtombergFan:
         self.extras: dict[str, object] = {}
         self.last_read: float | None = None  # monotonic time of the last successful read
         self.exchange_ok: bool | None = None  # did the last exchange succeed
+        # Subscriptions (CCCDs) switched on for this link, read at each full
+        # read: names, "(ind)" for indications; None if unknown (not read yet,
+        # or the read failed). For debugging: the fan locks up on
+        # subscriptions left on when a link ends.
+        self.subscriptions: list[str] | None = None
 
         self._client: BleakClient | None = None
         self._callbacks: list[StateCallback] = []
@@ -1225,11 +1243,40 @@ class AtombergFan:
             if text_state is not None:
                 self.series = text_state.series
         st = decode_notification(await self._read(CMD_CHAR))
+        await self._read_subscriptions()
         self.last_read = monotonic()
         self._set_exchange_ok(True)
         if st is not None:
             self._emit(st)
         return st
+
+    async def _read_subscriptions(self) -> None:
+        """Read every CCCD of this link into `subscriptions`. Read only;
+        never fails the read it follows (a failure leaves it unknown)."""
+        client = self._client
+        if client is None:
+            self.subscriptions = None
+            return
+
+        async def _read_all() -> list[str]:
+            found: list[str] = []
+            for service in client.services:
+                for char in service.characteristics:
+                    desc = char.get_descriptor(CCCD_UUID)
+                    if desc is None:
+                        continue
+                    value = bytes(await client.read_gatt_descriptor(desc))
+                    if label := _subscription_label(char.uuid, char.handle, value):
+                        found.append(label)
+            return found
+
+        try:
+            self.subscriptions = await asyncio.wait_for(_read_all(), SUBSCRIPTIONS_READ_TIMEOUT)
+        except Exception as err:  # noqa: BLE001 - debugging aid only
+            _LOGGER.debug("%s: could not read the subscriptions: %r", self.address, err)
+            self.subscriptions = None
+            return
+        _LOGGER.debug("%s: subscriptions on: %s", self.address, ", ".join(self.subscriptions) or "none")
 
     async def _read_controls(self) -> FanState | None:
         """The 4-byte state only: every control, without the extra details."""
