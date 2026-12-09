@@ -348,6 +348,42 @@ async def test_refresh_keeps_timer(fake_fan):
     assert fan.details is not None and fan.details.rpm == 240
 
 
+async def test_refresh_reads_the_subscriptions(make_fan):
+    """A full read lists the CCCDs that are on; read only, nothing written."""
+    fan, client = make_fan()  # no proxy: Service Changed stays as the stack set it
+    await fan.async_refresh()
+    assert fan.subscriptions == ["Service Changed (ind)"]
+
+    fan, client = make_fan(proxy=True)  # switched off right after connecting
+    await fan.async_refresh()
+    assert fan.subscriptions == []
+    assert client.proxy_api.descriptor_writes == [(0x05, b"\x00\x00")]  # only the switch-off
+
+
+async def test_failed_subscription_read_leaves_them_unknown(fake_fan, monkeypatch):
+    fan, client = fake_fan
+
+    async def fail(_desc):
+        raise TimeoutError
+
+    monkeypatch.setattr(client, "read_gatt_descriptor", fail)
+    st = await fan.async_refresh()
+    assert st is not None  # the state read itself still succeeds
+    assert fan.subscriptions is None
+
+
+def test_subscription_labels():
+    from aioatombergfan.const import CMD_CHAR
+    from aioatombergfan.device import SERVICE_CHANGED_UUID, _subscription_label
+
+    assert _subscription_label(SERVICE_CHANGED_UUID, 4, b"\x00\x00") is None
+    assert _subscription_label(SERVICE_CHANGED_UUID, 4, b"\x02\x00") == "Service Changed (ind)"
+    assert _subscription_label(CMD_CHAR, 0x10, b"\x01\x00") == "State"
+    assert _subscription_label("0000abcd-0000-1000-8000-00805f9b34fb", 0x2A, b"\x03\x00") == (
+        "0x002A (notify, ind)"
+    )
+
+
 async def test_refresh_learns_series(make_fan):
     from aioatombergfan.const import CMD_CHAR, STATE_CHAR
 

@@ -17,8 +17,9 @@ class FakeDescriptor:
 
 
 class FakeCharacteristic:
-    def __init__(self, handle, descriptors=None):
+    def __init__(self, handle, uuid, descriptors=None):
         self.handle = handle
+        self.uuid = uuid
         self._descriptors = descriptors or {}
 
     def get_descriptor(self, uuid):
@@ -32,12 +33,23 @@ class FakeServices:
 
         self.cccd = FakeDescriptor(0x05)
         self._chars = {
-            CMD_CHAR: FakeCharacteristic(0x10),
-            SERVICE_CHANGED_UUID: FakeCharacteristic(0x04, {CCCD_UUID: self.cccd}),
+            CMD_CHAR: FakeCharacteristic(0x10, CMD_CHAR),
+            SERVICE_CHANGED_UUID: FakeCharacteristic(
+                0x04, SERVICE_CHANGED_UUID, {CCCD_UUID: self.cccd}
+            ),
         }
 
     def get_characteristic(self, uuid):
         return self._chars.get(uuid)
+
+    def __iter__(self):
+        """One service holding every characteristic (enough for the CCCD scan)."""
+        return iter([FakeService(list(self._chars.values()))])
+
+
+class FakeService:
+    def __init__(self, characteristics):
+        self.characteristics = characteristics
 
 
 class FakeProxyApi:
