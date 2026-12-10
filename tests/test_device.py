@@ -73,6 +73,77 @@ async def test_failed_read_back_leaves_the_subscriptions_unknown(make_fan):
     assert seen == [["Service Changed (ind)"], None]
 
 
+async def test_slow_read_back_does_not_fail_the_switch_off(make_fan, monkeypatch, caplog):
+    from aioatombergfan import device as devmod
+
+    monkeypatch.setattr(devmod, "SERVICE_CHANGED_OFF_TIMEOUT", 0.2)
+    monkeypatch.setattr(devmod, "CCCD_READ_BACK_TIMEOUT", 0.05)
+    fan, client = make_fan(proxy=True)
+    seen: list[list[str] | None] = []
+    fan.add_subscriptions_callback(lambda: seen.append(fan.subscriptions))
+    real_read = client.read_gatt_descriptor
+
+    async def slow_after_switch_off(desc):
+        if client.proxy_api.descriptor_writes:
+            await asyncio.sleep(0.15)  # within the switch-off's limit, past the read-back's
+        return await real_read(desc)
+
+    client.read_gatt_descriptor = slow_after_switch_off
+    await fan.set_speed(3)
+    assert client.service_changed_cccd == b"\x00\x00"
+    assert "could not switch off" not in caplog.text
+    assert seen == [["Service Changed (ind)"], None]
+
+
+async def test_subscriptions_found_on_during_a_link_are_switched_off(make_fan, caplog):
+    fan, client = make_fan(persistent=True, proxy=True)
+    await fan.async_refresh()
+    assert fan.subscriptions == []
+    client.service_changed_cccd = b"\x02\x00"  # switched on again during the link
+    client.proxy_api.descriptor_writes.clear()
+    seen: list[list[str] | None] = []
+    fan.add_subscriptions_callback(lambda: seen.append(fan.subscriptions))
+    await fan.async_refresh()
+    assert seen == [["Service Changed (ind)"], []]  # found on, then read back off
+    assert client.proxy_api.descriptor_writes == [(0x05, b"\x00\x00")]
+    assert "subscriptions found on during the link: Service Changed (ind); switching off" in caplog.text
+    await fan.async_shutdown()
+
+
+async def test_failed_switch_off_during_a_link_does_not_fail_the_read(make_fan, caplog):
+    fan, client = make_fan(persistent=True, proxy=True)
+    await fan.async_refresh()
+    client.service_changed_cccd = b"\x02\x00"
+
+    async def _broken_write(*_args):
+        raise TimeoutError
+
+    client.proxy_api.bluetooth_gatt_write_descriptor = _broken_write
+    st = await fan.async_refresh()
+    assert st is not None and fan.exchange_ok is True
+    assert fan.subscriptions is None
+    assert "could not switch off the subscriptions" in caplog.text
+    await fan.async_shutdown()
+
+
+async def test_nothing_is_switched_off_during_a_link_when_all_are_off(make_fan, caplog):
+    fan, client = make_fan(persistent=True, proxy=True)
+    await fan.async_refresh()
+    client.proxy_api.descriptor_writes.clear()
+    await fan.async_refresh()
+    assert client.proxy_api.descriptor_writes == []
+    assert "found on during the link" not in caplog.text
+    await fan.async_shutdown()
+
+
+async def test_without_a_proxy_nothing_is_switched_off_during_a_link(fake_fan, caplog):
+    fan, client = fake_fan
+    await fan.async_refresh()
+    assert fan.subscriptions == ["Service Changed (ind)"]
+    assert client.service_changed_cccd == b"\x02\x00"
+    assert "found on during the link" not in caplog.text
+
+
 async def test_proxy_leaves_service_changed_alone_when_already_off(make_fan):
     fan, client = make_fan(proxy=True)
     client.service_changed_cccd = b"\x00\x00"

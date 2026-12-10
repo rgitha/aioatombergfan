@@ -74,7 +74,12 @@ when a link ends (it locks up after 6-11 of them, until power-cycled), and it
 sends notifications without one anyway. Through an ESPHome proxy, the Service
 Changed indications the proxy's stack switches on are switched off again right
 after each link comes up (within `SERVICE_CHANGED_OFF_TIMEOUT`, not retried: a
-failure is logged and the exchange goes on), and every link gets the fan's
+failure is logged and the exchange goes on), then read back (within
+`CCCD_READ_BACK_TIMEOUT`). Each full read then reads every CCCD into
+`subscriptions` (outside the read's own limit, never failing it); any found on
+is warned about, switched off (within `SUBSCRIPTIONS_OFF_TIMEOUT`) and read
+back. Each of these readings is reported through
+`add_subscriptions_callback`. Every link gets the fan's
 notifications by asking the proxy to forward them (nothing written to the
 fan; within `FORWARD_TIMEOUT` and what is left of the connect deadline: if
 that fails, commands are confirmed by reading back, and the next exchange
@@ -144,7 +149,9 @@ PERSISTENT_LATENCY = 0  # the fan listens at every event: commands aren't delaye
 PERSISTENT_TIMEOUT = 800  # 8 s, as ESPHome's own
 SET_PARAMS_TIMEOUT = 5.0  # asking for the connection parameters
 
-SERVICE_CHANGED_OFF_TIMEOUT = 2.0  # switching Service Changed off, all of it
+SERVICE_CHANGED_OFF_TIMEOUT = 2.0  # switching Service Changed off: the read before and the write
+SUBSCRIPTIONS_OFF_TIMEOUT = 2.0  # switching off subscriptions found on during a link
+CCCD_READ_BACK_TIMEOUT = 1.0  # reading back what was switched off (shown in `subscriptions`)
 FORWARD_TIMEOUT = 2.0  # asking the proxy to forward notifications
 SERVICE_CHANGED_UUID = "00002a05-0000-1000-8000-00805f9b34fb"
 CCCD_UUID = "00002902-0000-1000-8000-00805f9b34fb"
@@ -761,8 +768,9 @@ class AtombergFan:
         logged and the exchange goes on.
 
         Service Changed is read just before the switch-off and again just
-        after it; each reading sets `subscriptions` (until the next full
-        read) and is reported, so both show in the Subscriptions history."""
+        after it (within CCCD_READ_BACK_TIMEOUT, outside the limit above); each
+        reading sets `subscriptions` (until the next full read) and is
+        reported, so both show in the Subscriptions history."""
         proxy = self._proxy_backend(client)
         if proxy is None:
             _LOGGER.debug("%s: not through a proxy: Service Changed left as the stack set it", self.address)
@@ -774,13 +782,13 @@ class AtombergFan:
             _LOGGER.debug("%s: no Service Changed CCCD", self.address)
             return
 
-        async def _switch_off() -> None:
+        async def _switch_off() -> bool:
             before = bytes(await client.read_gatt_descriptor(desc))
             label = _subscription_label(char.uuid, char.handle, before)
             self._set_subscriptions([label] if label else [])
             if not any(before):
                 _LOGGER.debug("%s: Service Changed indications already off", self.address)
-                return
+                return False
             # bleak refuses CCCD writes; write it through the proxy, as
             # bleak-esphome's own start_notify does.
             await api.bluetooth_gatt_write_descriptor(
@@ -789,20 +797,36 @@ class AtombergFan:
             _LOGGER.debug(
                 "%s: Service Changed indications switched off (were %s)", self.address, before.hex()
             )
-            try:
-                after = bytes(await client.read_gatt_descriptor(desc))
-            except Exception as err:  # noqa: BLE001 - the switch-off itself went through
-                _LOGGER.debug("%s: could not read Service Changed back: %r", self.address, err)
-                self._set_subscriptions(None)
-                return
-            label = _subscription_label(char.uuid, char.handle, after)
-            self._set_subscriptions([label] if label else [])
+            return True
 
         try:
-            await asyncio.wait_for(_switch_off(), SERVICE_CHANGED_OFF_TIMEOUT)
+            written = await asyncio.wait_for(_switch_off(), SERVICE_CHANGED_OFF_TIMEOUT)
         except Exception as err:  # noqa: BLE001 - never fails the exchange it precedes
             _LOGGER.error("%s: could not switch off Service Changed indications: %r", self.address, err)
             self._set_subscriptions(None)  # not known whether it's still on
+            return
+        if written:
+            await self._read_cccds_back(client, [(char, desc)])
+
+    async def _read_cccds_back(self, client: BleakClient, cccds: list[tuple[Any, Any]]) -> None:
+        """Read back CCCDs just switched off into `subscriptions`, within
+        CCCD_READ_BACK_TIMEOUT; a failure only leaves it unknown."""
+
+        async def _read() -> list[str]:
+            on: list[str] = []
+            for char, desc in cccds:
+                value = bytes(await client.read_gatt_descriptor(desc))
+                if label := _subscription_label(char.uuid, char.handle, value):
+                    on.append(label)
+            return on
+
+        try:
+            on = await asyncio.wait_for(_read(), CCCD_READ_BACK_TIMEOUT)
+        except Exception as err:  # noqa: BLE001 - the switch-off itself went through
+            _LOGGER.debug("%s: could not read the subscriptions back: %r", self.address, err)
+            self._set_subscriptions(None)
+            return
+        self._set_subscriptions(on)
 
     async def _ensure_subscribed(self) -> None:
         """Every link through a proxy: ask the proxy to forward the state
@@ -1255,12 +1279,15 @@ class AtombergFan:
                 _LOGGER.debug("%s: background read gives way to a user request", self.address)
                 return self.state
             try:
-                return await asyncio.wait_for(self._read_state(), READ_TIMEOUT)
+                st = await asyncio.wait_for(self._read_state(), READ_TIMEOUT)
             except (TimeoutError, asyncio.TimeoutError) as err:
                 _LOGGER.debug("%s: %s got no reply within %g s", self.address, purpose, READ_TIMEOUT)
                 raise NotConnected(
                     f"{self.address}: no reply within {READ_TIMEOUT:g} s"
                 ) from err
+            # After the read, outside its limit: never fails it.
+            await self._read_subscriptions()
+            return st
 
     async def _read_state(self) -> FanState | None:
         """The state string (series and extra details), then the 4-byte
@@ -1274,7 +1301,6 @@ class AtombergFan:
             if text_state is not None:
                 self.series = text_state.series
         st = decode_notification(await self._read(CMD_CHAR))
-        await self._read_subscriptions()
         self.last_read = monotonic()
         self._set_exchange_ok(True)
         if st is not None:
@@ -1282,15 +1308,17 @@ class AtombergFan:
         return st
 
     async def _read_subscriptions(self) -> None:
-        """Read every CCCD of this link into `subscriptions`. Read only;
-        never fails the read it follows (a failure leaves it unknown)."""
+        """Read every CCCD of this link into `subscriptions`, after a full
+        read. Through a proxy, any found on is reported, warned about,
+        switched off (within SUBSCRIPTIONS_OFF_TIMEOUT) and read back. Never
+        fails the read it follows: a failure leaves `subscriptions` unknown."""
         client = self._client
         if client is None:
-            self.subscriptions = None
+            self._set_subscriptions(None)
             return
 
-        async def _read_all() -> list[str]:
-            found: list[str] = []
+        async def _read_all() -> list[tuple[str, Any, Any]]:
+            found: list[tuple[str, Any, Any]] = []
             for service in client.services:
                 for char in service.characteristics:
                     desc = char.get_descriptor(CCCD_UUID)
@@ -1298,16 +1326,43 @@ class AtombergFan:
                         continue
                     value = bytes(await client.read_gatt_descriptor(desc))
                     if label := _subscription_label(char.uuid, char.handle, value):
-                        found.append(label)
+                        found.append((label, char, desc))
             return found
 
         try:
-            self.subscriptions = await asyncio.wait_for(_read_all(), SUBSCRIPTIONS_READ_TIMEOUT)
+            found = await asyncio.wait_for(_read_all(), SUBSCRIPTIONS_READ_TIMEOUT)
         except Exception as err:  # noqa: BLE001 - debugging aid only
             _LOGGER.debug("%s: could not read the subscriptions: %r", self.address, err)
-            self.subscriptions = None
+            self._set_subscriptions(None)
             return
-        _LOGGER.debug("%s: subscriptions on: %s", self.address, ", ".join(self.subscriptions) or "none")
+        labels = [label for label, _char, _desc in found]
+        self._set_subscriptions(labels)
+        _LOGGER.debug("%s: subscriptions on: %s", self.address, ", ".join(labels) or "none")
+        if not found:
+            return
+        proxy = self._proxy_backend(client)
+        if proxy is None:
+            return  # the host's stack manages them
+        api, address, _cancels = proxy
+        _LOGGER.warning(
+            "%s: subscriptions found on during the link: %s; switching off",
+            self.address, ", ".join(labels),
+        )
+
+        async def _switch_off() -> None:
+            for _label, _char, desc in found:
+                # bleak refuses CCCD writes; write through the proxy.
+                await api.bluetooth_gatt_write_descriptor(
+                    address, desc.handle, b"\x00\x00", SUBSCRIPTIONS_OFF_TIMEOUT
+                )
+
+        try:
+            await asyncio.wait_for(_switch_off(), SUBSCRIPTIONS_OFF_TIMEOUT)
+        except Exception as err:  # noqa: BLE001 - never fails the read it follows
+            _LOGGER.error("%s: could not switch off the subscriptions: %r", self.address, err)
+            self._set_subscriptions(None)  # not known which are still on
+            return
+        await self._read_cccds_back(client, [(char, desc) for _label, char, desc in found])
 
     async def _read_controls(self) -> FanState | None:
         """The 4-byte state only: every control, without the extra details."""
