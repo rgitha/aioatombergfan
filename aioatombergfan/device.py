@@ -219,6 +219,7 @@ def parse_advert_name(name: str | None) -> tuple[str, str] | None:
 StateCallback = Callable[[FanState], None]
 LinkCallback = Callable[[bool], None]
 ExchangeCallback = Callable[[bool], None]
+SubscriptionsCallback = Callable[[], None]
 CommandCallback = Callable[[dict[str, object]], None]
 # Returns the adapter or proxy that heard the fan recently, or None if it
 # hasn't been heard recently (a failed attempt then isn't the proxy's fault).
@@ -269,6 +270,7 @@ class AtombergFan:
         self._callbacks: list[StateCallback] = []
         self._link_callbacks: list[LinkCallback] = []
         self._exchange_callbacks: list[ExchangeCallback] = []
+        self._subscriptions_callbacks: list[SubscriptionsCallback] = []
         self._command_callbacks: list[CommandCallback] = []
         self._link_up = False
         self._subscribed = False  # notification forwarding set up (or not possible)
@@ -338,6 +340,20 @@ class AtombergFan:
         """Call cb(ok) when the last exchange's outcome changes."""
         self._exchange_callbacks.append(cb)
         return lambda: self._exchange_callbacks.remove(cb)
+
+    def add_subscriptions_callback(self, cb: SubscriptionsCallback) -> Callable[[], None]:
+        """Call cb() when `subscriptions` is set by the Service Changed
+        readings around the switch-off at the start of a link."""
+        self._subscriptions_callbacks.append(cb)
+        return lambda: self._subscriptions_callbacks.remove(cb)
+
+    def _set_subscriptions(self, on: list[str] | None) -> None:
+        self.subscriptions = on
+        for cb in list(self._subscriptions_callbacks):
+            try:
+                cb()
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("subscriptions callback failed")
 
     def _set_exchange_ok(self, ok: bool) -> None:
         if ok == self.exchange_ok:
@@ -742,7 +758,11 @@ class AtombergFan:
         """Through a proxy: switch off the Service Changed indications its
         stack switched on, so no subscription is left if the link drops.
         Gets SERVICE_CHANGED_OFF_TIMEOUT in all, not retried; a failure is
-        logged and the exchange goes on."""
+        logged and the exchange goes on.
+
+        Service Changed is read just before the switch-off and again just
+        after it; each reading sets `subscriptions` (until the next full
+        read) and is reported, so both show in the Subscriptions history."""
         proxy = self._proxy_backend(client)
         if proxy is None:
             _LOGGER.debug("%s: not through a proxy: Service Changed left as the stack set it", self.address)
@@ -756,6 +776,8 @@ class AtombergFan:
 
         async def _switch_off() -> None:
             before = bytes(await client.read_gatt_descriptor(desc))
+            label = _subscription_label(char.uuid, char.handle, before)
+            self._set_subscriptions([label] if label else [])
             if not any(before):
                 _LOGGER.debug("%s: Service Changed indications already off", self.address)
                 return
@@ -767,11 +789,20 @@ class AtombergFan:
             _LOGGER.debug(
                 "%s: Service Changed indications switched off (were %s)", self.address, before.hex()
             )
+            try:
+                after = bytes(await client.read_gatt_descriptor(desc))
+            except Exception as err:  # noqa: BLE001 - the switch-off itself went through
+                _LOGGER.debug("%s: could not read Service Changed back: %r", self.address, err)
+                self._set_subscriptions(None)
+                return
+            label = _subscription_label(char.uuid, char.handle, after)
+            self._set_subscriptions([label] if label else [])
 
         try:
             await asyncio.wait_for(_switch_off(), SERVICE_CHANGED_OFF_TIMEOUT)
         except Exception as err:  # noqa: BLE001 - never fails the exchange it precedes
             _LOGGER.error("%s: could not switch off Service Changed indications: %r", self.address, err)
+            self._set_subscriptions(None)  # not known whether it's still on
 
     async def _ensure_subscribed(self) -> None:
         """Every link through a proxy: ask the proxy to forward the state

@@ -47,11 +47,40 @@ async def test_proxy_switches_off_service_changed_on_connect(make_fan):
     assert client.service_changed_cccd == b"\x00\x00"
 
 
+async def test_service_changed_is_reported_before_and_after_the_switch_off(make_fan):
+    fan, client = make_fan(proxy=True)
+    seen: list[list[str] | None] = []
+    fan.add_subscriptions_callback(lambda: seen.append(fan.subscriptions))
+    await fan.set_speed(3)
+    assert seen == [["Service Changed (ind)"], []]
+    assert fan.subscriptions == []
+
+
+async def test_failed_read_back_leaves_the_subscriptions_unknown(make_fan):
+    fan, client = make_fan(proxy=True)
+    seen: list[list[str] | None] = []
+    fan.add_subscriptions_callback(lambda: seen.append(fan.subscriptions))
+    real_read = client.read_gatt_descriptor
+
+    async def fail_after_switch_off(desc):
+        if client.proxy_api.descriptor_writes:
+            raise TimeoutError
+        return await real_read(desc)
+
+    client.read_gatt_descriptor = fail_after_switch_off
+    await fan.set_speed(3)
+    assert client.service_changed_cccd == b"\x00\x00"  # the switch-off went through
+    assert seen == [["Service Changed (ind)"], None]
+
+
 async def test_proxy_leaves_service_changed_alone_when_already_off(make_fan):
     fan, client = make_fan(proxy=True)
     client.service_changed_cccd = b"\x00\x00"
+    seen: list[list[str] | None] = []
+    fan.add_subscriptions_callback(lambda: seen.append(fan.subscriptions))
     await fan.set_speed(3)
     assert client.proxy_api.descriptor_writes == []
+    assert seen == [[]]  # one reading, nothing to switch off
 
 
 async def test_failed_service_changed_switch_off_only_warns(make_fan, caplog):
