@@ -1,6 +1,6 @@
 # aioatombergfan
 
-Local **Bluetooth LE** control for Atomberg smart fans. No cloud, no account.
+Local control for Atomberg smart fans over **Bluetooth LE** or **Wi-Fi**. No cloud, no account.
 
 Verified on an **Atomberg R1 (Renesa)**. The protocol was reverse-engineered from a
 real device; other series follow the vendor's developer documentation and aren't
@@ -59,7 +59,49 @@ async def main():
 asyncio.run(main())
 ```
 
-## How it works
+## Wi-Fi
+```python
+import asyncio
+from aioatombergfan import AtombergWifiFan, WifiListener, wifi
+
+async def main():
+    listener = WifiListener()
+    await listener.async_start()
+    fans = await wifi.async_scan(listener)          # device_id -> WifiMessage
+    device_id, message = next(iter(fans.items()))
+    fan = AtombergWifiFan(device_id, message.series, listener=listener)
+    fan.start()
+    fan.handle_message(message)                     # the IP address the scan heard
+    await fan.set_speed(3)
+    fan.stop()
+    listener.close()
+
+asyncio.run(main())
+```
+- A fan must already be set up on Wi-Fi, on the same network as the host.
+- `AtombergWifiFan` has the same command and read methods as `AtombergFan`. `device_id` is
+  the fan's Wi-Fi MAC address, which is also part of the fan's Bluetooth name, so both
+  routes identify the same fan.
+- Commands are the same JSON as over Bluetooth, sent to the fan's IP address on UDP port
+  5600. The fan doesn't acknowledge them.
+- The fan broadcasts on UDP port 5625: a presence beacon `<device_id>_<series>`, and
+  hex-encoded JSON with `device_id` and `state_string` (the same string a Bluetooth read
+  returns). A relay may put a `PROXY TCP4` line in front of a message. The fan's IP address
+  is taken from each broadcast.
+- One `WifiListener` serves every fan: it binds port 5625 (with port reuse, as other
+  software binds it too), hands each message to the fan with that `device_id` and sends
+  commands. `wifi.async_scan` lists the fans heard within 3 seconds.
+- A command is confirmed by a broadcast showing the change within 2 seconds. If none
+  arrives, one `{"read":1}` is sent and the state broadcast waited for 2 seconds more;
+  otherwise `CommandNotConfirmed` is raised. A command is never resent, so a lost
+  confirmation can't apply it twice.
+- A read sends `{"read":1}` and waits up to 5 seconds for the state broadcast. A state
+  broadcast counts as a full read (`last_read`) at most once a minute.
+- The fan is heard while a broadcast arrived within the last 12 seconds.
+- Untested on a real fan: the fans tested so far send nothing on the local network without
+  the vendor's cloud.
+
+## How it works (Bluetooth)
 - Commands are plain JSON written to the command characteristic. Each command sets **one**
   setting; the fan ignores a command that carries two. `set_speed` powers the fan on if it
   was off. `set_light` turns the light on with a brightness and/or colour as several
@@ -108,8 +150,9 @@ asyncio.run(main())
 ## Limits
 - **Untested:** whether the fan accepts a second BLE connection while one is open. If your
   phone cannot connect while this holds the link, use the default connect-on-demand mode.
-- Wi-Fi control is intentionally left out: the R1 drops its Wi-Fi unless it reaches the
-  vendor cloud, so BLE is the local path.
+- **Untested:** Wi-Fi control. The R1 sends nothing on the local network without the vendor
+  cloud, so Bluetooth is the tested local path.
+- The CLI is Bluetooth only.
 
 ## Development
 ```bash
