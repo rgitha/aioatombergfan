@@ -782,9 +782,12 @@ class AtombergFan:
             _LOGGER.debug("%s: no Service Changed CCCD", self.address)
             return
 
+        assert char is not None  # desc came from it
+        char_uuid, char_handle = char.uuid, char.handle
+
         async def _switch_off() -> bool:
             before = bytes(await client.read_gatt_descriptor(desc))
-            label = _subscription_label(char.uuid, char.handle, before)
+            label = _subscription_label(char_uuid, char_handle, before)
             self._set_subscriptions([label] if label else [])
             if not any(before):
                 _LOGGER.debug("%s: Service Changed indications already off", self.address)

@@ -162,7 +162,7 @@ class WifiListener(asyncio.DatagramProtocol):
             reuse_port=hasattr(socket, "SO_REUSEPORT"),
             allow_broadcast=True,
         )
-        self._transport = transport  # type: ignore[assignment]
+        self._transport = transport
         _LOGGER.debug("Listening for fans on UDP port %d", self.port)
 
     def close(self) -> None:
